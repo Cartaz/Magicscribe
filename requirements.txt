@@ -1,4 +1,0 @@
-# Runtime. PySide6 is the CI reference version: install.sh replaces it with
-# the PySide6 release that matches the system Qt used by KDE layer-shell-qt.
-PySide6==6.12.0
-jeepney==0.9.0

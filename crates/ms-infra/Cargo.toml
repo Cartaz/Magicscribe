@@ -1,0 +1,19 @@
+[package]
+name = "ms-infra"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+jiff.workspace = true
+ms-core.workspace = true
+rustix.workspace = true
+suite-dbus.workspace = true
+suite-platform.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "ms-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ab_glyph.workspace = true
+ms-core.workspace = true
+resvg.workspace = true
+tiny-skia.workspace = true
+tracing.workspace = true
+
+[[bin]]
+name = "bench_renderer"
+path = "src/bin/bench_renderer.rs"

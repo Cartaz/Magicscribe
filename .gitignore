@@ -1,14 +1,9 @@
-# Python bytecode / caches
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
+# Rust build artifacts
+/target/
 
-# Local virtual environment
+# Leftovers of the Python version
 .venv/
+__pycache__/
 
 # Local editor / OS noise
 *.swp
