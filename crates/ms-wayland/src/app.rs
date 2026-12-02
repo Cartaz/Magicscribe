@@ -341,6 +341,10 @@ impl WaylandApp {
             }
             return;
         }
+        // The toolbar must be mapped after the overlay it has to stay above.
+        if self.home_output.as_ref() == Some(&output) {
+            self.drop_chrome();
+        }
         self.overlays.push(OverlayView::new(
             &self.factory,
             &self.qh,

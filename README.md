@@ -28,6 +28,7 @@ Good to know:
 - Starting MagicScribe again while it is running brings the toolbar back.
 - If the monitor showing the toolbar is disconnected, the toolbar moves to another one.
 - Only mouse-like pointers draw; touch and pressure are not supported.
+- The toolbar is operated with the pointer: apart from the shortcuts, its buttons cannot be reached from the keyboard or by screen readers.
 
 ## Workspace architecture
 

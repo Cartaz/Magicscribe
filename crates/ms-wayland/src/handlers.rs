@@ -129,7 +129,9 @@ impl CompositorHandler for WaylandApp {
         if let Some(shell) = self.shell_mut(role) {
             shell.waiting_frame = false;
         }
-        self.apply_drag();
+        if matches!(role, SurfaceRole::Control | SurfaceRole::Floating) {
+            self.drag_frame_done();
+        }
         self.draw_role(role);
     }
 

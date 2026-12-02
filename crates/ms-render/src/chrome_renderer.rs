@@ -718,10 +718,23 @@ fn load_font() -> Option<FontVec> {
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
     ];
-    CANDIDATES.iter().find_map(|path| {
+    let load = |path: &str| {
         let bytes = std::fs::read(path).ok()?;
         FontVec::try_from_vec(bytes).ok()
-    })
+    };
+    CANDIDATES
+        .iter()
+        .find_map(|path| load(path))
+        .or_else(|| load(&fontconfig_sans()?))
+}
+
+/// Path of the font that fontconfig picks for `sans-serif`.
+fn fontconfig_sans() -> Option<String> {
+    let output = std::process::Command::new("fc-match")
+        .args(["--format=%{file}", "sans-serif"])
+        .output()
+        .ok()?;
+    String::from_utf8(output.stdout).ok()
 }
 
 fn rasterize_icon(tree: &usvg::Tree, px_size: u32, tint: Option<(u8, u8, u8)>) -> Pixmap {
@@ -1154,6 +1167,14 @@ mod tests {
         renderer.draw_status_dot(&mut tile.as_mut(), tile_rect, center, Some(1.0), 1.0);
         assert_eq!(tile.pixel(12, 12), full.pixel(52, 52));
         assert_eq!(tile.pixel(3, 12), full.pixel(43, 52));
+    }
+
+    #[test]
+    fn fontconfig_fallback_names_an_existing_font() {
+        // Machines without fontconfig have nothing to check.
+        if let Some(path) = fontconfig_sans().filter(|path| !path.is_empty()) {
+            assert!(std::path::Path::new(&path).is_file(), "{path}");
+        }
     }
 
     #[test]

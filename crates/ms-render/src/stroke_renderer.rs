@@ -336,6 +336,11 @@ fn render_circle(pixmap: &mut PixmapMut<'_>, stroke: &Stroke, transform: Transfo
     }
     let p1 = stroke.points[0];
     let p2 = *stroke.points.last().expect("len >= 2");
+    if p1.x == p2.x || p1.y == p2.y {
+        // An ellipse without area would be invisible.
+        render_line(pixmap, stroke, transform);
+        return;
+    }
     let Some(rect) = normalized_rect(p1, p2) else {
         return;
     };
@@ -366,6 +371,18 @@ mod tests {
             render_stroke(&mut pixmap.as_mut(), stroke, Transform::identity(), None);
         }
         pixmap
+    }
+
+    #[test]
+    fn a_click_is_visible_with_every_drawing_tool() {
+        for tool in ToolType::ALL {
+            if tool == ToolType::Eraser {
+                continue;
+            }
+            let points = vec![Point::new(50.0, 50.0); 2];
+            let pixmap = render(&[Stroke::new(tool, points, "#ff0000", 6.0)]);
+            assert!(pixmap.pixel(50, 50).unwrap().alpha() > 0, "{tool:?}");
+        }
     }
 
     fn pixel_rgba(pixmap: &Pixmap, x: u32, y: u32) -> (u8, u8, u8, u8) {

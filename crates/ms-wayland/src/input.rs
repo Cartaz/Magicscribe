@@ -19,21 +19,55 @@ pub enum CursorKey {
 }
 
 /// Press on the toolbar logo or on the floating palette that may turn into a move.
+///
+/// Positions are reported relative to the surface, which takes a frame to move: in the meantime
+/// they may refer to either place, and the one closest to where the pointer was heading is used.
 #[derive(Debug, Clone, Copy)]
 pub struct ShellDrag {
-    press: (f64, f64),
+    /// Where the surface was grabbed, relative to it.
+    grip: Point,
     moving: bool,
-    /// Pointer offset not applied to the surface position yet.
-    pending: (f64, f64),
+    /// Pointer position and last movement, in monitor coordinates.
+    pointer: Point,
+    velocity: Point,
+    /// Place the surface may still have to leave.
+    previous_origin: Option<Point>,
 }
 
 impl ShellDrag {
-    fn new(press: (f64, f64)) -> Self {
+    fn new(origin: Point, (x, y): (f64, f64)) -> Self {
         Self {
-            press,
+            grip: Point::new(x, y),
             moving: false,
-            pending: (0.0, 0.0),
+            pointer: Point::new(origin.x + x, origin.y + y),
+            velocity: Point::new(0.0, 0.0),
+            previous_origin: None,
         }
+    }
+
+    fn track(&mut self, origin: Point, (x, y): (f64, f64)) {
+        let expected = Point::new(
+            self.pointer.x + self.velocity.x,
+            self.pointer.y + self.velocity.y,
+        );
+        let error = |p: &Point| (p.x - expected.x).hypot(p.y - expected.y);
+        let pointer = self
+            .previous_origin
+            .into_iter()
+            .chain([origin])
+            .map(|origin| Point::new(origin.x + x, origin.y + y))
+            .min_by(|a, b| error(a).total_cmp(&error(b)))
+            .expect("at least one origin");
+        self.velocity = Point::new(pointer.x - self.pointer.x, pointer.y - self.pointer.y);
+        self.pointer = pointer;
+    }
+
+    /// Where the surface has to be for the grip to stay under the pointer.
+    fn target(&self) -> Point {
+        Point::new(
+            (self.pointer.x - self.grip.x).round(),
+            (self.pointer.y - self.grip.y).round(),
+        )
     }
 }
 
@@ -151,50 +185,73 @@ impl WaylandApp {
 
     // --- Moving the toolbar and the floating palette ---
 
-    fn drag_motion(&mut self, (x, y): (f64, f64)) {
-        let Some(drag) = &mut self.drag else {
-            return;
-        };
-        let delta = (x - drag.press.0, y - drag.press.1);
-        if !drag.moving && delta.0.hypot(delta.1) >= DRAG_THRESHOLD_PX {
-            drag.moving = true;
-            self.dismiss_tooltip();
-        }
-        if let Some(drag) = &mut self.drag
-            && drag.moving
-        {
-            drag.pending = delta;
-            self.apply_drag();
+    fn chrome_origin(&self) -> Point {
+        let geom = &self.shell_geom;
+        if geom.control_visible {
+            Point::new(geom.control_x, geom.control_y)
+        } else {
+            Point::new(geom.floating_x, geom.floating_y)
         }
     }
 
-    /// Moves the dragged surface, at most once per frame: positions reported in between still
-    /// refer to its previous place.
-    pub(crate) fn apply_drag(&mut self) {
+    fn start_drag(&mut self, position: (f64, f64)) {
+        self.drag = Some(ShellDrag::new(self.chrome_origin(), position));
+    }
+
+    fn drag_motion(&mut self, position: (f64, f64)) {
+        let origin = self.chrome_origin();
         let Some(drag) = &mut self.drag else {
             return;
         };
-        let (dx, dy) = (drag.pending.0.round(), drag.pending.1.round());
-        let geom = &mut self.shell_geom;
-        let (surface, x, y) = if let Some(control) = &mut self.control {
-            (control, geom.control_x + dx, geom.control_y + dy)
-        } else if let Some(floating) = &mut self.floating {
-            (floating, geom.floating_x + dx, geom.floating_y + dy)
-        } else {
+        drag.track(origin, position);
+        let (dx, dy) = (position.0 - drag.grip.x, position.1 - drag.grip.y);
+        if !drag.moving && dx.hypot(dy) >= DRAG_THRESHOLD_PX {
+            drag.moving = true;
+            self.dismiss_tooltip();
+        }
+        self.apply_drag(false);
+    }
+
+    /// Moves the dragged surface, at most once per frame unless it is the `last` move.
+    pub(crate) fn apply_drag(&mut self, last: bool) {
+        let origin = self.chrome_origin();
+        let Some(drag) = self.drag.as_mut().filter(|drag| drag.moving) else {
             return;
         };
-        if (dx == 0.0 && dy == 0.0) || !surface.shell.can_draw() {
+        let Some(chrome) = self.control.as_mut().or(self.floating.as_mut()) else {
+            return;
+        };
+        if !(last || chrome.shell.can_draw()) {
             return;
         }
-        drag.pending = (0.0, 0.0);
-        if geom.control_visible {
-            geom.move_control_to(x, y);
-            surface.shell.set_position(geom.control_x, geom.control_y);
+        let target = drag.target();
+        let geom = &mut self.shell_geom;
+        let moved = if geom.control_visible {
+            geom.move_control_to(target.x, target.y);
+            Point::new(geom.control_x, geom.control_y)
         } else {
-            geom.move_floating_to(x, y);
-            surface.shell.set_position(geom.floating_x, geom.floating_y);
+            geom.move_floating_to(target.x, target.y);
+            Point::new(geom.floating_x, geom.floating_y)
+        };
+        if moved != origin {
+            drag.previous_origin = Some(origin);
+            chrome.shell.set_position(moved.x, moved.y);
+            chrome.shell.commit_frame(&self.qh);
         }
-        surface.shell.commit_frame(&self.qh);
+    }
+
+    /// A frame with the moved surface was shown.
+    pub(crate) fn drag_frame_done(&mut self) {
+        if let Some(drag) = &mut self.drag {
+            drag.previous_origin = None;
+        }
+        self.apply_drag(false);
+    }
+
+    /// Ends a press, returning whether it moved the surface (`None` without a press).
+    fn end_drag(&mut self) -> Option<bool> {
+        self.apply_drag(true);
+        self.drag.take().map(|drag| drag.moving)
     }
 
     // --- Toolbar ---
@@ -224,7 +281,7 @@ impl WaylandApp {
                 self.control_pressed = target;
                 match target {
                     Some(ControlHitTarget::Logo) => {
-                        self.drag = Some(ShellDrag::new(event.position));
+                        self.start_drag(event.position);
                     }
                     Some(ControlHitTarget::SizeSlider) => self.preview_slider(&layout, x),
                     _ => {}
@@ -262,8 +319,8 @@ impl WaylandApp {
         let pressed = self.control_pressed.take();
         if let Some(size) = self.slider_preview.take() {
             self.set_tool_size(f64::from(size));
-        } else if let Some(drag) = self.drag.take() {
-            if drag.moving {
+        } else if let Some(moved) = self.end_drag() {
+            if moved {
                 self.refresh_control();
             } else {
                 self.minimize_to_floating();
@@ -302,11 +359,14 @@ impl WaylandApp {
             PointerEventKind::Motion { .. } => self.drag_motion(event.position),
             PointerEventKind::Press {
                 button: BTN_LEFT, ..
-            } => self.drag = Some(ShellDrag::new(event.position)),
+            } => self.start_drag(event.position),
             PointerEventKind::Release {
                 button: BTN_LEFT, ..
-            } if self.drag.take().is_some_and(|drag| !drag.moving) => {
-                self.restore_control_panel();
+            } => {
+                let clicked = self.end_drag() == Some(false);
+                if clicked {
+                    self.restore_control_panel();
+                }
             }
             _ => {}
         }
@@ -401,6 +461,23 @@ fn hotkey_matches(hotkey: &str, key: &str, modifiers: [bool; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_follows_the_pointer_whichever_place_positions_refer_to() {
+        let old = Point::new(100.0, 100.0);
+        let new = Point::new(110.0, 100.0);
+        let mut drag = ShellDrag::new(old, (50.0, 50.0));
+        drag.track(old, (60.0, 50.0));
+        assert_eq!(drag.target(), new);
+
+        // The surface is moving to `new`; this position still refers to `old`…
+        drag.previous_origin = Some(old);
+        drag.track(new, (70.0, 50.0));
+        assert_eq!(drag.target(), Point::new(120.0, 100.0));
+        // …and this one already refers to `new`.
+        drag.track(new, (70.0, 50.0));
+        assert_eq!(drag.target(), Point::new(130.0, 100.0));
+    }
 
     #[test]
     fn letters_are_found_on_every_layout() {

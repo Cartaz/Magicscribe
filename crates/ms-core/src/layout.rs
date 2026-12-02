@@ -319,6 +319,8 @@ impl ShellGeometry {
     }
 
     pub fn minimize_to_floating(&mut self) {
+        // The icon takes the place of the logo, which may be scrolled out of view.
+        self.scroll_offset = 0.0;
         let logo_center = self.control_logo_center();
         self.floating_x = logo_center.x - FLOATING_SIZE * 0.5;
         self.floating_y = logo_center.y - FLOATING_SIZE * 0.5;
@@ -490,6 +492,16 @@ mod tests {
             short.hit_test(52.0, short.surface_rect.y + 1.0),
             Some(ControlHitTarget::SurfaceBackground)
         );
+    }
+
+    #[test]
+    fn minimizing_a_scrolled_toolbar_does_not_move_it() {
+        let mut geom = ShellGeometry::new(1920.0, 600.0);
+        geom.show_control_panel();
+        geom.scroll_offset = 150.0;
+        geom.minimize_to_floating();
+        geom.restore_control_panel();
+        assert_eq!((geom.control_x, geom.control_y), (20.0, 20.0));
     }
 
     #[test]

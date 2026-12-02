@@ -106,12 +106,21 @@ fn write_snapshot_atomic(path: &Path, data: &SettingsData) {
 
 /// Keeps an unreadable settings file aside instead of overwriting it with the defaults.
 fn set_aside(path: &Path) {
-    let mut backup = path.as_os_str().to_os_string();
-    backup.push(".bak");
+    let backup = (0..)
+        .map(|n| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(".bak");
+            if n > 0 {
+                name.push(format!(".{n}"));
+            }
+            PathBuf::from(name)
+        })
+        .find(|candidate| !candidate.exists())
+        .expect("endless candidates");
     match fs::rename(path, &backup) {
         Ok(()) => warn!(
             "File impostazioni non valido conservato in {}",
-            Path::new(&backup).display()
+            backup.display()
         ),
         Err(err) => error!("Impossibile conservare il file impostazioni non valido: {err}"),
     }
@@ -124,6 +133,7 @@ pub struct SettingsStore {
     saved: Option<SettingsData>,
     /// Spawned on the first save.
     writer: Option<BackgroundWriter>,
+    /// Nothing is saved any more.
     closed: bool,
 }
 
@@ -142,9 +152,15 @@ impl SettingsStore {
                 info!("Nessun file impostazioni trovato, uso i default");
                 return store;
             }
-            Err(err) => {
-                warn!("Errore caricamento impostazioni: {err}");
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                warn!("Impostazioni non in UTF-8: uso i default");
                 set_aside(&store.path);
+                return store;
+            }
+            Err(err) => {
+                // The file may be fine: never replace it with the defaults.
+                warn!("Impostazioni non leggibili, non verranno salvate: {err}");
+                store.closed = true;
                 return store;
             }
         };
@@ -177,7 +193,6 @@ impl SettingsStore {
 
     pub fn persist_snapshot(&mut self, data: SettingsData) {
         if self.closed {
-            warn!("SettingsStore già chiuso: salvataggio ignorato");
             return;
         }
         self.data = data;
@@ -271,6 +286,33 @@ mod tests {
                 11
             );
         }
+    }
+
+    #[test]
+    fn earlier_backups_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for content in ["first", "second"] {
+            fs::write(&path, content).unwrap();
+            SettingsStore::load(path.clone());
+        }
+        let read = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("settings.json.bak"), "first");
+        assert_eq!(read("settings.json.bak.1"), "second");
+    }
+
+    #[test]
+    fn unreadable_settings_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        // Reading a directory fails with something other than "not found".
+        let path = dir.path().join("settings.json");
+        fs::create_dir(&path).unwrap();
+        let mut store = SettingsStore::load(path.clone());
+        let data = with_pen_size(&store, 11.0);
+        store.persist_snapshot(data);
+        store.close();
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

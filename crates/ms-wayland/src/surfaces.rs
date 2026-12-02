@@ -145,7 +145,7 @@ impl ShellSurface {
     }
 
     fn physical_size(&self, width: u32, height: u32) -> (u32, u32) {
-        let px = |logical: u32| (f64::from(logical) * self.scale).ceil().max(1.0) as u32;
+        let px = |logical: u32| (f64::from(logical) * self.scale).round().max(1.0) as u32;
         (px(width), px(height))
     }
 

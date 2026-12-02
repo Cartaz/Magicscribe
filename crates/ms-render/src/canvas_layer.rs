@@ -77,8 +77,8 @@ impl CanvasLayer {
     }
 
     pub fn physical_size(&self) -> (u32, u32) {
-        let w = (self.logical_width * self.scale).ceil().max(1.0) as u32;
-        let h = (self.logical_height * self.scale).ceil().max(1.0) as u32;
+        let w = (self.logical_width * self.scale).round().max(1.0) as u32;
+        let h = (self.logical_height * self.scale).round().max(1.0) as u32;
         (w, h)
     }
 
