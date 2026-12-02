@@ -1,7 +1,7 @@
 //! Infrastructure layer for MagicScribe:
-//! - XDG paths & rotating log file
+//! - XDG paths, rotating log file and panic logging
 //! - Atomic JSON settings store with coalescing background writer
-//! - Single-instance `flock(2)` guard with PID tracking
+//! - Single-instance `flock(2)` guard that can wake the running instance
 //! - XDG GlobalShortcuts Portal adapter (`suite-dbus`)
 //! - System Tray (`ksni` via `suite-dbus`)
 
@@ -15,5 +15,5 @@ pub mod tray;
 pub use paths::AppPaths;
 pub use settings_store::SettingsStore;
 pub use shortcuts::{GlobalShortcutService, ShortcutAction};
-pub use single_instance::SingleInstanceGuard;
+pub use single_instance::{AcquireError, SingleInstanceGuard, wake_running_instance};
 pub use tray::{TrayAction, TrayHandle, spawn_tray};

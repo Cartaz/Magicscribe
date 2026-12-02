@@ -5,7 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+jiff.workspace = true
 ms-core.workspace = true
+rustix.workspace = true
 suite-dbus.workspace = true
 suite-platform.workspace = true
 serde_json.workspace = true

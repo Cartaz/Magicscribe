@@ -5,9 +5,11 @@ pub mod constants;
 pub mod layout;
 pub mod models;
 pub mod settings;
+pub mod simplify;
 pub mod smooth;
 pub mod stroke_manager;
 pub mod tool_manager;
+pub mod tooltip;
 
 pub use app_controller::AppController;
 pub use constants::{AppMeta, COLOR_PRESETS, HotkeyDefaults, LogDefaults};
@@ -17,8 +19,9 @@ pub use layout::{
 };
 pub use models::{
     AppState, DrawingState, Point, Stroke, TOOL_SPECS, ToolConfig, ToolSpec, ToolType,
-    parse_tool_type, tool_label, tool_spec,
+    parse_tool_type,
 };
 pub use settings::{SettingsData, migrate_legacy_color, normalize_color};
 pub use stroke_manager::{StrokeManager, UNDO_MAX_DEPTH};
 pub use tool_manager::ToolManager;
+pub use tooltip::{TooltipState, tooltip_origin, tooltip_text, tooltip_widest_text};

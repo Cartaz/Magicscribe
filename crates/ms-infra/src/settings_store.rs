@@ -1,6 +1,7 @@
-//! Persistent validated JSON settings store with optional coalescing background writer.
+//! Validated JSON settings persisted by a coalescing background writer.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -9,8 +10,6 @@ use ms_core::SettingsData;
 use serde_json::Value;
 use suite_platform::atomic_write_bytes;
 use tracing::{debug, error, info, warn};
-
-use crate::paths::AppPaths;
 
 struct WriterState {
     pending: Option<SettingsData>,
@@ -72,17 +71,15 @@ impl BackgroundWriter {
         }
     }
 
-    fn close_and_flush(&mut self, final_snapshot: SettingsData) {
+    fn close_and_flush(mut self) {
         {
             let (lock, cvar) = &*self.shared;
-            if let Ok(mut state) = lock.lock() {
-                if state.closed {
-                    return;
-                }
-                state.closed = true;
-                state.pending = Some(final_snapshot);
-                cvar.notify_one();
-            }
+            let mut state = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            state.closed = true;
+            cvar.notify_one();
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -91,134 +88,117 @@ impl BackgroundWriter {
 }
 
 fn write_snapshot_atomic(path: &Path, data: &SettingsData) {
-    match serde_json::to_string_pretty(&data.to_json_value()) {
-        Ok(json) => {
-            if let Err(err) = atomic_write_bytes(path, json.as_bytes(), 0o644) {
-                error!(
-                    "Errore salvataggio impostazioni in {}: {err}",
-                    path.display()
-                );
-            } else {
-                debug!("Impostazioni salvate in {}", path.display());
-            }
-        }
+    let json = match serde_json::to_string_pretty(&data.to_json_value()) {
+        Ok(json) => json,
         Err(err) => {
             error!("Errore serializzazione impostazioni: {err}");
+            return;
         }
+    };
+    match atomic_write_bytes(path, json.as_bytes(), 0o644) {
+        Ok(()) => debug!("Impostazioni salvate in {}", path.display()),
+        Err(err) => error!(
+            "Errore salvataggio impostazioni in {}: {err}",
+            path.display()
+        ),
+    }
+}
+
+/// Keeps an unreadable settings file aside instead of overwriting it with the defaults.
+fn set_aside(path: &Path) {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".bak");
+    match fs::rename(path, &backup) {
+        Ok(()) => warn!(
+            "File impostazioni non valido conservato in {}",
+            Path::new(&backup).display()
+        ),
+        Err(err) => error!("Impossibile conservare il file impostazioni non valido: {err}"),
     }
 }
 
 pub struct SettingsStore {
     path: PathBuf,
     data: SettingsData,
+    /// What the file on disk already says, as far as we know.
+    saved: Option<SettingsData>,
+    /// Spawned on the first save.
     writer: Option<BackgroundWriter>,
     closed: bool,
 }
 
 impl SettingsStore {
-    pub fn new(path: Option<PathBuf>, background_persistence: bool) -> Self {
-        let path = path.unwrap_or_else(|| AppPaths::resolve().settings_file);
-        let writer = if background_persistence {
-            Some(BackgroundWriter::spawn(path.clone()))
-        } else {
-            None
-        };
-        Self {
+    pub fn load(path: PathBuf) -> Self {
+        let mut store = Self {
             path,
             data: SettingsData::default(),
-            writer,
+            saved: None,
+            writer: None,
             closed: false,
+        };
+        let text = match fs::read_to_string(&store.path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                info!("Nessun file impostazioni trovato, uso i default");
+                return store;
+            }
+            Err(err) => {
+                warn!("Errore caricamento impostazioni: {err}");
+                set_aside(&store.path);
+                return store;
+            }
+        };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(parsed) if parsed.is_object() => {
+                let (loaded, migrated_any) = SettingsData::from_json_value(&parsed);
+                store.data = loaded.clone();
+                info!("Impostazioni caricate da {}", store.path.display());
+                if migrated_any {
+                    store.queue_save();
+                } else {
+                    store.saved = Some(loaded);
+                }
+            }
+            Ok(_) => {
+                warn!("Impostazioni ignorate: la radice JSON deve essere un oggetto");
+                set_aside(&store.path);
+            }
+            Err(err) => {
+                warn!("Errore parsing JSON impostazioni: {err}");
+                set_aside(&store.path);
+            }
         }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
+        store
     }
 
     pub fn data(&self) -> &SettingsData {
         &self.data
     }
 
-    pub fn load(&mut self) {
-        if !self.path.exists() {
-            info!("Nessun file impostazioni trovato, uso i default");
+    pub fn persist_snapshot(&mut self, data: SettingsData) {
+        if self.closed {
+            warn!("SettingsStore già chiuso: salvataggio ignorato");
             return;
         }
-        let text = match fs::read_to_string(&self.path) {
-            Ok(t) => t,
-            Err(err) => {
-                warn!("Errore caricamento impostazioni: {err}");
-                return;
-            }
-        };
-        let parsed: Value = match serde_json::from_str(&text) {
-            Ok(v) => v,
-            Err(err) => {
-                warn!("Errore parsing JSON impostazioni: {err}");
-                return;
-            }
-        };
-        if !parsed.is_object() {
-            warn!("Configurazione ignorata: la radice JSON deve essere un oggetto");
-            return;
-        }
-        let (loaded, migrated_any) = SettingsData::from_json_value(&parsed);
-        self.data = loaded;
-        info!("Impostazioni caricate da {}", self.path.display());
-        if migrated_any {
+        self.data = data;
+        if self.saved.as_ref() != Some(&self.data) {
             self.queue_save();
         }
     }
 
-    pub fn persist_snapshot(&mut self, data: SettingsData) -> bool {
-        if self.closed {
-            warn!("SettingsStore gia' chiuso: salvataggio ignorato");
-            return false;
-        }
-        if self.data == data {
-            return true;
-        }
-        self.data = data;
-        self.queue_save();
-        true
-    }
-
-    pub fn set_by_key(&mut self, key: &str, value: &Value) -> bool {
-        if self.closed {
-            warn!("SettingsStore gia' chiuso: mutazione ignorata per '{key}'");
-            return false;
-        }
-        let mut next = self.data.clone();
-        if !next.set_by_key(key, value) {
-            return false;
-        }
-        if next == self.data {
-            return true;
-        }
-        self.data = next;
-        self.queue_save();
-        true
-    }
-
+    /// Waits until every queued change is on disk. Nothing is written if nothing changed.
     pub fn close(&mut self) {
-        if self.closed {
-            return;
-        }
         self.closed = true;
-        if let Some(mut writer) = self.writer.take() {
-            writer.close_and_flush(self.data.clone());
+        if let Some(writer) = self.writer.take() {
+            writer.close_and_flush();
         }
     }
 
-    fn queue_save(&self) {
-        if self.closed {
-            return;
-        }
-        if let Some(writer) = &self.writer {
-            writer.enqueue(self.data.clone());
-        } else {
-            write_snapshot_atomic(&self.path, &self.data);
-        }
+    fn queue_save(&mut self) {
+        self.saved = Some(self.data.clone());
+        self.writer
+            .get_or_insert_with(|| BackgroundWriter::spawn(self.path.clone()))
+            .enqueue(self.data.clone());
     }
 }
 
@@ -232,97 +212,82 @@ impl Drop for SettingsStore {
 mod tests {
     use super::*;
     use ms_core::ToolType;
-    use serde_json::json;
 
-    #[test]
-    fn set_persists_and_reloads() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let mut store = SettingsStore::new(Some(path.clone()), false);
-        assert!(store.set_by_key("pen_size", &json!(10)));
-
-        let mut reloaded = SettingsStore::new(Some(path), false);
-        reloaded.load();
-        assert_eq!(reloaded.data().tool_size(ToolType::Pen), 10);
+    fn with_pen_size(store: &SettingsStore, size: f64) -> SettingsData {
+        let mut data = store.data().clone();
+        data.set_tool_size(ToolType::Pen, size);
+        data
     }
 
     #[test]
-    fn legacy_colors_are_migrated_and_rewritten_once() {
+    fn last_change_is_on_disk_after_close() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        fs::write(
-            &path,
-            serde_json::to_string(&json!({
-                "pen_color": "rgba(12, 34, 56, 0.5)",
-                "line_color": "#80AABBCC"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let mut store = SettingsStore::new(Some(path.clone()), false);
-        store.load();
-        assert_eq!(store.data().tool_color(ToolType::Pen), Some("#0c2238"));
-        assert_eq!(store.data().tool_color(ToolType::Line), Some("#aabbcc"));
-
-        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(saved["pen_color"], "#0c2238");
-        assert_eq!(saved["line_color"], "#aabbcc");
-    }
-
-    #[test]
-    fn background_persistence_flushes_on_close() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("background.json");
-        let mut store = SettingsStore::new(Some(path.clone()), true);
-        assert!(store.set_by_key("pen_size", &json!(17)));
+        let mut store = SettingsStore::load(path.clone());
+        for size in [10.0, 12.0, 17.0] {
+            let data = with_pen_size(&store, size);
+            store.persist_snapshot(data);
+        }
         store.close();
+        let data = with_pen_size(&store, 22.0);
+        store.persist_snapshot(data);
 
-        let mut reloaded = SettingsStore::new(Some(path), false);
-        reloaded.load();
+        let reloaded = SettingsStore::load(path);
         assert_eq!(reloaded.data().tool_size(ToolType::Pen), 17);
     }
 
     #[test]
-    fn closed_settings_reject_mutation() {
+    fn unchanged_settings_do_not_touch_the_disk() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("closed.json");
-        let mut store = SettingsStore::new(Some(path), true);
+        let path = dir.path().join("settings.json");
+        let mut store = SettingsStore::load(path.clone());
         store.close();
-        assert!(!store.set_by_key("pen_size", &json!(22)));
+        assert!(!path.exists());
+
+        let original = r#"{"pen_size": 9, "unknown_future_key": 1}"#;
+        fs::write(&path, original).unwrap();
+        let mut store = SettingsStore::load(path.clone());
+        let data = store.data().clone();
+        store.persist_snapshot(data);
+        store.close();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
 
     #[test]
-    fn loads_real_python_settings_format_compatibly() {
+    fn invalid_files_are_set_aside_instead_of_overwritten() {
+        for content in [&b"{ not json"[..], b"[1, 2]", b"\xff\xfe"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.json");
+            fs::write(&path, content).unwrap();
+            let mut store = SettingsStore::load(path.clone());
+            assert_eq!(store.data(), &SettingsData::default());
+            let data = with_pen_size(&store, 11.0);
+            store.persist_snapshot(data);
+            store.close();
+            let backup = dir.path().join("settings.json.bak");
+            assert_eq!(fs::read(backup).unwrap(), content);
+            assert_eq!(
+                SettingsStore::load(path).data().tool_size(ToolType::Pen),
+                11
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_colors_are_migrated_and_rewritten() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         fs::write(
             &path,
-            r##"{
-  "show_control_on_start": true,
-  "last_tool": "rect",
-  "pen_size": 31,
-  "pen_color": "#ff8800",
-  "eraser_size": 100,
-  "line_size": 3,
-  "line_color": "#27ae60",
-  "rect_size": 100,
-  "rect_color": "#ff0000",
-  "circle_size": 3,
-  "circle_color": "#ff8800",
-  "smooth_size": 5,
-  "smooth_color": "#ff0000"
-}"##,
+            r##"{"pen_color": "rgba(12, 34, 56, 0.5)", "line_color": "#80AABBCC"}"##,
         )
         .unwrap();
+        let mut store = SettingsStore::load(path.clone());
+        assert_eq!(store.data().tool_color(ToolType::Pen), Some("#0c2238"));
+        store.close();
 
-        let mut store = SettingsStore::new(Some(path), false);
-        store.load();
-        assert!(store.data().show_control_on_start);
-        assert_eq!(store.data().last_tool, ToolType::Rect);
-        assert_eq!(store.data().tool_size(ToolType::Pen), 31);
-        assert_eq!(store.data().tool_color(ToolType::Pen), Some("#ff8800"));
-        assert_eq!(store.data().tool_size(ToolType::Eraser), 100);
-        assert_eq!(store.data().tool_size(ToolType::Rect), 100);
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["pen_color"], "#0c2238");
+        assert_eq!(saved["line_color"], "#aabbcc");
     }
 }

@@ -1,7 +1,10 @@
 //! Application controller: single mutable domain boundary exposed to UI and infra.
 
+use std::rc::Rc;
+
 use crate::models::{AppState, DrawingState, Stroke, ToolConfig, ToolType};
 use crate::settings::SettingsData;
+use crate::simplify::{SIMPLIFY_TOLERANCE, simplify_polyline};
 use crate::stroke_manager::StrokeManager;
 use crate::tool_manager::ToolManager;
 
@@ -60,12 +63,8 @@ impl AppController {
         self.strokes.stroke_count()
     }
 
-    pub fn strokes(&self) -> &[Stroke] {
+    pub fn strokes(&self) -> &[Rc<Stroke>] {
         self.strokes.strokes()
-    }
-
-    pub fn strokes_snapshot(&self) -> Vec<Stroke> {
-        self.strokes.get_strokes()
     }
 
     pub fn current_tool(&self) -> ToolType {
@@ -74,10 +73,6 @@ impl AppController {
 
     pub fn current_config(&self) -> ToolConfig {
         self.tools.current_config()
-    }
-
-    pub fn config_for(&self, tool_type: ToolType) -> ToolConfig {
-        self.tools.config_for(tool_type)
     }
 
     pub fn toggle_drawing(&mut self) -> StateChanges {
@@ -132,18 +127,19 @@ impl AppController {
         }
     }
 
-    pub fn create_stroke(&self, tool_type: ToolType) -> Stroke {
-        let config = self.tools.config_for(tool_type);
+    pub fn create_current_stroke(&self) -> Stroke {
+        let config = self.current_config();
         Stroke::new(config.tool_type, Vec::new(), config.color, config.size)
     }
 
-    pub fn create_current_stroke(&self) -> Stroke {
-        self.create_stroke(self.current_tool())
-    }
-
-    pub fn finalize_stroke(&mut self, stroke: Stroke) -> StateChanges {
+    /// Commits a finished stroke, dropping the points that do not affect its shape.
+    pub fn finalize_stroke(&mut self, mut stroke: Stroke) -> StateChanges {
         if stroke.points.is_empty() {
             return StateChanges::default();
+        }
+        // Smooth strokes derive their curve from the raw arc length: keep them verbatim.
+        if matches!(stroke.tool_type, ToolType::Pen | ToolType::Eraser) {
+            stroke.points = simplify_polyline(&stroke.points, SIMPLIFY_TOLERANCE);
         }
         self.strokes.add_stroke(stroke);
         StateChanges {
@@ -246,10 +242,10 @@ mod tests {
             "#ff0000",
             5.0,
         ));
-        let expected = controller.strokes_snapshot();
+        let expected = controller.strokes().to_vec();
         assert!(controller.clear_screen().history);
         assert_eq!(controller.stroke_count(), 0);
         assert!(controller.undo().history);
-        assert_eq!(controller.strokes_snapshot(), expected);
+        assert_eq!(controller.strokes().to_vec(), expected);
     }
 }

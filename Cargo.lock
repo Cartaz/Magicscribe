@@ -903,7 +903,9 @@ dependencies = [
 name = "ms-infra"
 version = "2.0.0"
 dependencies = [
+ "jiff",
  "ms-core",
+ "rustix",
  "serde_json",
  "suite-dbus",
  "suite-platform",
@@ -936,7 +938,7 @@ dependencies = [
  "tracing",
  "wayland-client",
  "wayland-protocols",
- "wayland-protocols-wlr",
+ "wayland-protocols-plasma",
 ]
 
 [[package]]
@@ -1518,6 +1520,7 @@ dependencies = [
 [[package]]
 name = "suite-dbus"
 version = "0.1.0"
+source = "git+https://github.com/Cartaz/rust-suite-common?rev=6052cb12fa9f3c40c644ab2929cc7754ef09b44a#6052cb12fa9f3c40c644ab2929cc7754ef09b44a"
 dependencies = [
  "futures-util",
  "ksni",
@@ -1533,6 +1536,7 @@ dependencies = [
 [[package]]
 name = "suite-platform"
 version = "0.1.0"
+source = "git+https://github.com/Cartaz/rust-suite-common?rev=6052cb12fa9f3c40c644ab2929cc7754ef09b44a#6052cb12fa9f3c40c644ab2929cc7754ef09b44a"
 dependencies = [
  "jiff",
  "rustix",
@@ -2084,6 +2088,19 @@ name = "wayland-protocols-misc"
 version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e9567599ef23e09b8dad6e429e5738d4509dfc46b3b21f32841a304d16b29c8"
+dependencies = [
+ "bitflags 2.13.2",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-scanner",
+]
+
+[[package]]
+name = "wayland-protocols-plasma"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b6d8cf1eb2c1c31ed1f5643c88a6e53538129d4af80030c8cabd1f9fa884d91"
 dependencies = [
  "bitflags 2.13.2",
  "wayland-backend",

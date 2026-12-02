@@ -4,8 +4,7 @@ pub struct AppMeta;
 
 impl AppMeta {
     pub const NAME: &'static str = "MagicScribe";
-    pub const DISPLAY_NAME: &'static str = "MagicScribe";
-    pub const VERSION: &'static str = "2.0.0";
+    pub const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     pub const ORG_NAME: &'static str = "magicscribe";
 }
 

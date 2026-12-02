@@ -1,6 +1,4 @@
 //! Exact toolbar/floating-palette layout geometry, hit-testing, and 1:1 minimize/restore alignment.
-//!
-//! Coordinates match `ControlPanel.qml` and `FloatingPalette.qml` to the exact logical pixel.
 
 use crate::constants::COLOR_PRESETS;
 use crate::models::{Point, ToolType};
@@ -12,7 +10,7 @@ pub const PANEL_COLUMN_Y_PAD: f64 = 10.0;
 pub const PANEL_COLUMN_WIDTH: f64 = 64.0;
 pub const PANEL_COLUMN_SPACING: f64 = 5.0;
 
-// Exact implicit height of toolbarColumn in ControlPanel.qml:
+// Height of the toolbar column:
 // 48 (logo) + 24 (toggle) + 1 (div) + 284 (6*44 + 5*4 tools) + 1 (div)
 // + 188 (4*44 + 3*4 actions) + 1 (div) + 42 (size) + 32 (colors) + 8*5 (spacings) = 661
 pub const TOOLBAR_COLUMN_HEIGHT: f64 = 661.0;
@@ -193,6 +191,23 @@ impl ControlPanelLayout {
         }
     }
 
+    /// Vertical center of a control, used to anchor its tooltip.
+    pub fn target_center_y(&self, target: ControlHitTarget) -> f64 {
+        let rect = match target {
+            ControlHitTarget::Logo => self.logo_rect,
+            ControlHitTarget::DrawingToggle => self.drawing_toggle_rect,
+            ControlHitTarget::Tool(tool) => self.tool_rects[tool.index()].1,
+            ControlHitTarget::VisibilityToggle => self.visibility_rect,
+            ControlHitTarget::Undo => self.undo_rect,
+            ControlHitTarget::Redo => self.redo_rect,
+            ControlHitTarget::Clear => self.clear_rect,
+            ControlHitTarget::SizeSlider => self.slider_rect,
+            ControlHitTarget::ColorSwatch(i) => self.color_rects[i.min(7)],
+            ControlHitTarget::SurfaceBackground => self.surface_rect,
+        };
+        rect.center().y
+    }
+
     pub fn hit_test(&self, x: f64, y: f64) -> Option<ControlHitTarget> {
         if !self.surface_rect.contains(x, y) {
             return None;
@@ -319,6 +334,8 @@ impl ShellGeometry {
             let logo_center = self.control_logo_center();
             self.control_x += floating_center.x - logo_center.x;
             self.control_y += floating_center.y - logo_center.y;
+            // Near the screen edges a reachable toolbar wins over perfect alignment.
+            self.clamp_control();
         }
         self.show_control_panel();
     }
@@ -362,7 +379,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn logo_center_matches_qml_coordinate_fallback() {
+    fn logo_center_matches_the_floating_palette_offset() {
         let layout = ControlPanelLayout::compute(1080.0, 0.0);
         assert_eq!(layout.logo_rect.center(), Point::new(52.0, 50.0));
         assert_eq!(layout.panel_height, 713.0);
@@ -380,13 +397,13 @@ mod tests {
         assert!(geom.floating_visible);
         assert_eq!(geom.floating_center(), Point::new(152.0, 250.0));
 
-        // Drag floating icon to center (400, 600) -> top-left (371, 571)
-        geom.move_floating_to(371.0, 571.0);
+        // Drag floating icon to center (400, 300) -> top-left (371, 271)
+        geom.move_floating_to(371.0, 271.0);
         geom.restore_control_panel();
         assert!(geom.control_visible);
         assert!(!geom.floating_visible);
         assert_eq!(geom.control_x, 348.0);
-        assert_eq!(geom.control_y, 550.0);
+        assert_eq!(geom.control_y, 250.0);
     }
 
     #[test]
@@ -401,5 +418,76 @@ mod tests {
         geom.restore_control_panel();
         assert_eq!(geom.control_x, 100.0);
         assert_eq!(geom.control_y, 200.0);
+    }
+
+    #[test]
+    fn restore_at_the_screen_bottom_keeps_the_toolbar_reachable() {
+        let mut geom = ShellGeometry::new(1920.0, 1080.0);
+        geom.show_control_panel();
+        geom.minimize_to_floating();
+        geom.move_floating_to(1900.0, 1060.0);
+        geom.restore_control_panel();
+        assert!(geom.control_x + PANEL_WIDTH <= 1920.0);
+        assert!(geom.control_y + geom.control_panel_height() <= 1080.0);
+    }
+
+    #[test]
+    fn hit_test_finds_every_control_at_its_center() {
+        let layout = ControlPanelLayout::compute(1080.0, 0.0);
+        let mut targets = vec![
+            (layout.logo_rect, ControlHitTarget::Logo),
+            (layout.drawing_toggle_rect, ControlHitTarget::DrawingToggle),
+            (layout.visibility_rect, ControlHitTarget::VisibilityToggle),
+            (layout.undo_rect, ControlHitTarget::Undo),
+            (layout.redo_rect, ControlHitTarget::Redo),
+            (layout.clear_rect, ControlHitTarget::Clear),
+            (layout.slider_rect, ControlHitTarget::SizeSlider),
+        ];
+        targets.extend(
+            layout
+                .tool_rects
+                .map(|(t, r)| (r, ControlHitTarget::Tool(t))),
+        );
+        targets.extend((0..8).map(|i| (layout.color_rects[i], ControlHitTarget::ColorSwatch(i))));
+        for (rect, target) in targets {
+            let center = rect.center();
+            assert_eq!(layout.hit_test(center.x, center.y), Some(target));
+            assert_eq!(layout.target_center_y(target), center.y);
+        }
+        assert_eq!(layout.hit_test(2.0, 2.0), None);
+        assert_eq!(
+            layout.hit_test(52.0, layout.surface_rect.y + 1.0),
+            Some(ControlHitTarget::SurfaceBackground)
+        );
+    }
+
+    #[test]
+    fn slider_maps_its_handle_back_to_the_same_size() {
+        let layout = ControlPanelLayout::compute(1080.0, 0.0);
+        for size in 1..=100 {
+            let x = layout.slider_handle_center_x(f64::from(size));
+            assert_eq!(layout.slider_value_for_x(x), size);
+        }
+        assert_eq!(layout.slider_value_for_x(-500.0), 1);
+        assert_eq!(layout.slider_value_for_x(500.0), 100);
+    }
+
+    #[test]
+    fn short_screens_scroll_and_clamp_the_offset() {
+        let tall = ControlPanelLayout::compute(1080.0, 50.0);
+        assert_eq!((tall.max_scroll, tall.scroll_offset), (0.0, 0.0));
+
+        let short = ControlPanelLayout::compute(540.0, 9999.0);
+        assert_eq!(short.panel_height, 500.0);
+        assert_eq!(short.scroll_offset, short.max_scroll);
+        let last_swatch = short.color_rects[7];
+        let bottom = short.viewport_rect.y + short.viewport_rect.h;
+        assert!(last_swatch.y + last_swatch.h <= bottom);
+        // Controls scrolled above the viewport must not receive clicks.
+        assert!(short.logo_rect.y < short.viewport_rect.y);
+        assert_eq!(
+            short.hit_test(52.0, short.surface_rect.y + 1.0),
+            Some(ControlHitTarget::SurfaceBackground)
+        );
     }
 }

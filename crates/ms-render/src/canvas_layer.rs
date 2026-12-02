@@ -1,100 +1,79 @@
-//! Two-tier per-monitor stroke cache (`base_layer` beyond undo reach + incremental `committed_layer`).
+//! Per-monitor raster cache of the committed strokes.
 //!
-//! Matches `ui/quick/drawing_canvas.py` invariants:
-//! - Empty canvas allocates NO full-screen pixmap (`committed_layer == None`).
-//! - Appending a stroke paints only the newly added stroke onto `committed_layer`.
-//! - Undo/redo/clear/resize rebuilds from `base_layer`, redrawing at most `2 * undo_reach` strokes.
+//! - A monitor without ink holds no pixmap.
+//! - Appending a stroke paints only that stroke.
+//! - Undo/redo repaint only the area of the strokes that changed, replaying the strokes on top
+//!   of a frozen `base` layer that holds everything beyond undo reach.
+
+use std::rc::Rc;
 
 use ms_core::{Point, Stroke, UNDO_MAX_DEPTH};
-use tiny_skia::{Pixmap, PixmapMut, Transform};
+use tiny_skia::{Pixmap, Transform};
 
-use crate::stroke_renderer::{render_stroke, render_strokes};
+use crate::pixels::{PxRect, copy_rect_to_argb8888, copy_tile_to_argb8888, extract_tile};
+use crate::stroke_renderer::{LogicalRect, render_stroke, stroke_bounds};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct LayerSpec {
-    phys_w: u32,
-    phys_h: u32,
-    scale: f64,
-    origin_x: f64,
-    origin_y: f64,
-}
-
-fn fits(pixmap: Option<&Pixmap>, spec: Option<LayerSpec>, target: LayerSpec) -> bool {
-    pixmap.is_some()
-        && spec.is_some_and(|s| {
-            s.phys_w == target.phys_w
-                && s.phys_h == target.phys_h
-                && (s.scale - target.scale).abs() < 1e-6
-                && (s.origin_x - target.origin_x).abs() < 1e-6
-                && (s.origin_y - target.origin_y).abs() < 1e-6
-        })
-}
-
-fn starts_with_ids(strokes: &[Stroke], prefix_ids: &[u64]) -> bool {
-    prefix_ids.len() <= strokes.len()
-        && prefix_ids
-            .iter()
-            .zip(strokes.iter())
-            .all(|(&id, s)| id != 0 && s.id == id)
+#[derive(Debug, Clone, Copy)]
+struct Painted {
+    id: u64,
+    bounds: Option<LogicalRect>,
 }
 
 pub struct CanvasLayer {
-    global_origin: Point,
+    origin: Point,
     logical_width: f64,
     logical_height: f64,
     scale: f64,
     undo_reach: usize,
 
-    committed_layer: Option<Pixmap>,
-    committed_spec: Option<LayerSpec>,
-    layer_stroke_ids: Vec<u64>,
-    layer_stale: bool,
+    /// Strokes represented by `committed`, in order.
+    painted: Vec<Painted>,
+    /// `None` while no painted stroke touches this monitor.
+    committed: Option<Pixmap>,
+    /// Raster of `painted[..base_len]`.
+    base: Option<Pixmap>,
+    base_len: usize,
 
-    base_layer: Option<Pixmap>,
-    base_spec: Option<LayerSpec>,
-    base_stroke_ids: Vec<u64>,
-
-    /// Diagnostic counter incremented by the number of strokes rasterized into layers.
+    /// Diagnostic counter of strokes rasterized into the cache.
     pub strokes_rasterized: usize,
 }
 
 impl CanvasLayer {
-    pub fn new(global_origin: Point, logical_width: f64, logical_height: f64, scale: f64) -> Self {
-        Self::with_undo_reach(
-            global_origin,
-            logical_width,
-            logical_height,
-            scale,
-            UNDO_MAX_DEPTH,
-        )
+    pub fn new(origin: Point, logical_width: f64, logical_height: f64, scale: f64) -> Self {
+        Self::with_undo_reach(origin, logical_width, logical_height, scale, UNDO_MAX_DEPTH)
     }
 
     pub fn with_undo_reach(
-        global_origin: Point,
+        origin: Point,
         logical_width: f64,
         logical_height: f64,
         scale: f64,
         undo_reach: usize,
     ) -> Self {
         Self {
-            global_origin,
+            origin,
             logical_width,
             logical_height,
             scale: scale.max(1.0 / 120.0),
             undo_reach,
-            committed_layer: None,
-            committed_spec: None,
-            layer_stroke_ids: Vec::new(),
-            layer_stale: true,
-            base_layer: None,
-            base_spec: None,
-            base_stroke_ids: Vec::new(),
+            painted: Vec::new(),
+            committed: None,
+            base: None,
+            base_len: 0,
             strokes_rasterized: 0,
         }
     }
 
-    pub fn global_origin(&self) -> Point {
-        self.global_origin
+    pub fn origin(&self) -> Point {
+        self.origin
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    pub fn logical_size(&self) -> (f64, f64) {
+        (self.logical_width, self.logical_height)
     }
 
     pub fn physical_size(&self) -> (u32, u32) {
@@ -103,312 +82,439 @@ impl CanvasLayer {
         (w, h)
     }
 
-    pub fn has_committed_layer(&self) -> bool {
-        self.committed_layer.is_some()
+    pub fn holds_pixels(&self) -> bool {
+        self.committed.is_some() || self.base.is_some()
     }
 
-    pub fn set_geometry(&mut self, origin: Point, logical_w: f64, logical_h: f64, scale: f64) {
+    /// Updates the monitor geometry; returns `true` (dropping the cache) if it changed.
+    pub fn set_geometry(&mut self, origin: Point, width: f64, height: f64, scale: f64) -> bool {
         let scale = scale.max(1.0 / 120.0);
-        let changed = (self.global_origin.x - origin.x).abs() > 1e-6
-            || (self.global_origin.y - origin.y).abs() > 1e-6
-            || (self.logical_width - logical_w).abs() > 1e-6
-            || (self.logical_height - logical_h).abs() > 1e-6
-            || (self.scale - scale).abs() > 1e-6;
-        if !changed {
-            return;
-        }
-        self.global_origin = origin;
-        self.logical_width = logical_w;
-        self.logical_height = logical_h;
-        self.scale = scale;
-        self.committed_layer = None;
-        self.committed_spec = None;
-        self.base_layer = None;
-        self.base_spec = None;
-        self.base_stroke_ids.clear();
-        self.layer_stale = true;
-    }
-
-    pub fn mark_history_changed(&mut self) {
-        self.layer_stale = true;
-    }
-
-    fn current_spec(&self) -> LayerSpec {
-        let (phys_w, phys_h) = self.physical_size();
-        LayerSpec {
-            phys_w,
-            phys_h,
-            scale: self.scale,
-            origin_x: self.global_origin.x,
-            origin_y: self.global_origin.y,
-        }
-    }
-
-    fn world_to_physical(&self) -> Transform {
-        Transform::from_translate(
-            -(self.global_origin.x as f32),
-            -(self.global_origin.y as f32),
-        )
-        .post_scale(self.scale as f32, self.scale as f32)
-    }
-
-    /// Composes `committed_layer` + optional live `current_stroke` into `target`.
-    /// `target` must match `self.physical_size()`.
-    pub fn compose_frame(
-        &mut self,
-        target: &mut PixmapMut<'_>,
-        strokes: &[Stroke],
-        current_stroke: Option<&Stroke>,
-        annotations_visible: bool,
-    ) {
-        if !annotations_visible {
-            target.data_mut().fill(0);
-            return;
-        }
-
-        self.ensure_committed_layer(strokes);
-        if let Some(layer) = &self.committed_layer
-            && layer.data().len() == target.data_mut().len()
+        let same = |a: f64, b: f64| (a - b).abs() <= 1e-6;
+        if same(self.origin.x, origin.x)
+            && same(self.origin.y, origin.y)
+            && same(self.logical_width, width)
+            && same(self.logical_height, height)
+            && same(self.scale, scale)
         {
-            target.data_mut().copy_from_slice(layer.data());
-        } else {
-            target.data_mut().fill(0);
+            return false;
         }
-
-        if let Some(live) = current_stroke {
-            let transform = self.world_to_physical();
-            render_stroke(target, live, transform);
-        }
+        self.origin = origin;
+        self.logical_width = width;
+        self.logical_height = height;
+        self.scale = scale;
+        self.painted.clear();
+        self.release_layers();
+        true
     }
 
-    fn ensure_committed_layer(&mut self, strokes: &[Stroke]) {
-        let spec = self.current_spec();
-        if !self.layer_stale {
-            if self.layer_stroke_ids.is_empty() {
-                return;
-            }
-            if fits(self.committed_layer.as_ref(), self.committed_spec, spec) {
-                return;
-            }
+    /// Physical pixels covered by a global logical rectangle, if it touches this monitor.
+    pub fn to_px(&self, rect: LogicalRect) -> Option<PxRect> {
+        let (w, h) = self.physical_size();
+        let x = (rect.x - self.origin.x) * self.scale;
+        let y = (rect.y - self.origin.y) * self.scale;
+        PxRect::clipped(x, y, x + rect.w * self.scale, y + rect.h * self.scale, w, h)
+    }
+
+    /// Brings the cache in line with `strokes`; returns the pixels that changed.
+    pub fn sync(&mut self, strokes: &[Rc<Stroke>]) -> Option<PxRect> {
+        let common = self
+            .painted
+            .iter()
+            .zip(strokes)
+            .take_while(|(painted, stroke)| painted.id == stroke.id)
+            .count();
+        if common == self.painted.len() && common == strokes.len() {
+            return None;
         }
 
-        let previous_ids = std::mem::take(&mut self.layer_stroke_ids);
-        self.layer_stroke_ids = strokes.iter().map(|s| s.id).collect();
-        self.layer_stale = false;
+        let removed_any = common < self.painted.len();
+        let added = strokes[common..].iter().map(|stroke| Painted {
+            id: stroke.id,
+            bounds: stroke_bounds(stroke),
+        });
+        let removed = self.painted.split_off(common);
+        self.painted.extend(added);
+        let dirty = removed
+            .iter()
+            .chain(&self.painted[common..])
+            .filter_map(|p| p.bounds)
+            .reduce(LogicalRect::union)
+            .and_then(|bounds| self.to_px(bounds));
 
         if strokes.is_empty() {
-            self.committed_layer = None;
-            self.committed_spec = None;
-            return;
+            self.release_layers();
+            return dirty;
         }
+        if self.base_len > common {
+            self.base = None;
+            self.base_len = 0;
+        }
+        let dirty = dirty?;
 
-        let transform = self.world_to_physical();
-        if fits(self.committed_layer.as_ref(), self.committed_spec, spec)
-            && strokes.len() == previous_ids.len() + 1
-            && starts_with_ids(strokes, &previous_ids)
-        {
-            if let Some(layer) = self.committed_layer.as_mut() {
-                render_strokes(
-                    &mut layer.as_mut(),
-                    &strokes[strokes.len() - 1..],
-                    transform,
-                );
-                self.strokes_rasterized += 1;
-            }
+        if removed_any {
+            self.repaint(strokes, dirty);
         } else {
-            self.committed_layer = None;
-            self.committed_spec = None;
-            let covered = self.update_frozen_base(strokes, spec, transform);
-            let mut layer = if let Some(base) = &self.base_layer {
-                base.clone()
-            } else {
-                match Pixmap::new(spec.phys_w, spec.phys_h) {
-                    Some(p) => p,
-                    None => return,
-                }
-            };
-            let tail = &strokes[covered..];
-            if !tail.is_empty() {
-                render_strokes(&mut layer.as_mut(), tail, transform);
-                self.strokes_rasterized += tail.len();
-            }
-            self.committed_layer = Some(layer);
-            self.committed_spec = Some(spec);
+            self.append(strokes, common);
         }
-        let _ = self.update_frozen_base(strokes, spec, transform);
+        self.advance_base(strokes);
+        Some(dirty)
     }
 
-    fn update_frozen_base(
-        &mut self,
-        strokes: &[Stroke],
-        spec: LayerSpec,
-        transform: Transform,
-    ) -> usize {
-        if !(fits(self.base_layer.as_ref(), self.base_spec, spec)
-            && self.base_stroke_ids.len() <= strokes.len()
-            && starts_with_ids(strokes, &self.base_stroke_ids))
-        {
-            self.base_layer = None;
-            self.base_spec = None;
-            self.base_stroke_ids.clear();
-        }
-
-        let covered = self.base_stroke_ids.len();
-        let target = strokes.len().saturating_sub(self.undo_reach);
-        if target.saturating_sub(covered) > self.undo_reach
-            || (self.base_layer.is_none() && target > 0)
-        {
-            let mut advanced = if let Some(base) = &self.base_layer {
-                base.clone()
-            } else {
-                match Pixmap::new(spec.phys_w, spec.phys_h) {
-                    Some(p) => p,
-                    None => return 0,
-                }
-            };
-            let slice = &strokes[covered..target];
-            if !slice.is_empty() {
-                render_strokes(&mut advanced.as_mut(), slice, transform);
-                self.strokes_rasterized += slice.len();
+    /// Writes committed ink plus the live stroke into `rect` of a full-size ARGB8888 buffer.
+    pub fn paint(&self, live: Option<&Stroke>, rect: PxRect, dst: &mut [u8]) {
+        let (width, _) = self.physical_size();
+        let Some(live) = live else {
+            match &self.committed {
+                Some(layer) => copy_rect_to_argb8888(layer.data(), dst, rect, width),
+                None => (0..rect.h).for_each(|row| dst[rect.row_bytes(row, width)].fill(0)),
             }
-            self.base_layer = Some(advanced);
-            self.base_spec = Some(spec);
-            self.base_stroke_ids = strokes[..target].iter().map(|s| s.id).collect();
-            return target;
+            return;
+        };
+        let Some(mut tile) = Self::tile(self.committed.as_ref(), rect) else {
+            return;
+        };
+        render_stroke(
+            &mut tile.as_mut(),
+            live,
+            self.transform(rect),
+            Some(self.to_logical(rect)),
+        );
+        copy_tile_to_argb8888(&tile, dst, rect, width);
+    }
+
+    fn release_layers(&mut self) {
+        self.committed = None;
+        self.base = None;
+        self.base_len = 0;
+    }
+
+    fn to_logical(&self, rect: PxRect) -> LogicalRect {
+        LogicalRect {
+            x: f64::from(rect.x) / self.scale + self.origin.x,
+            y: f64::from(rect.y) / self.scale + self.origin.y,
+            w: f64::from(rect.w) / self.scale,
+            h: f64::from(rect.h) / self.scale,
         }
-        covered
+    }
+
+    /// Global logical coordinates to pixels relative to the top-left corner of `rect`.
+    fn transform(&self, rect: PxRect) -> Transform {
+        Transform::from_translate(-(self.origin.x as f32), -(self.origin.y as f32))
+            .post_scale(self.scale as f32, self.scale as f32)
+            .post_translate(-(rect.x as f32), -(rect.y as f32))
+    }
+
+    fn full(&self) -> PxRect {
+        let (w, h) = self.physical_size();
+        PxRect::full(w, h)
+    }
+
+    /// Copy of `rect` out of a full-size layer (transparent when there is none).
+    fn tile(layer: Option<&Pixmap>, rect: PxRect) -> Option<Pixmap> {
+        match layer {
+            Some(layer) => extract_tile(layer, rect),
+            None => Pixmap::new(rect.w, rect.h),
+        }
+    }
+
+    fn append(&mut self, strokes: &[Rc<Stroke>], from: usize) {
+        let full = self.full();
+        let transform = self.transform(full);
+        let Some(mut layer) = self
+            .committed
+            .take()
+            .or_else(|| Pixmap::new(full.w, full.h))
+        else {
+            return;
+        };
+        for stroke in &strokes[from..] {
+            render_stroke(&mut layer.as_mut(), stroke, transform, None);
+            self.strokes_rasterized += 1;
+        }
+        self.committed = Some(layer);
+    }
+
+    fn repaint(&mut self, strokes: &[Rc<Stroke>], rect: PxRect) {
+        let Some(mut tile) = Self::tile(self.base.as_ref(), rect) else {
+            return;
+        };
+        let clip = self.to_logical(rect);
+        let transform = self.transform(rect);
+        for i in self.base_len..strokes.len() {
+            if self.painted[i].bounds.is_some_and(|b| b.intersects(&clip)) {
+                render_stroke(&mut tile.as_mut(), &strokes[i], transform, Some(clip));
+                self.strokes_rasterized += 1;
+            }
+        }
+        let full = self.full();
+        if self.committed.is_none() {
+            self.committed = Pixmap::new(full.w, full.h);
+        }
+        if let Some(layer) = &mut self.committed {
+            for row in 0..rect.h {
+                let src = PxRect::full(rect.w, rect.h).row_bytes(row, rect.w);
+                layer.data_mut()[rect.row_bytes(row, full.w)].copy_from_slice(&tile.data()[src]);
+            }
+        }
+    }
+
+    /// Freezes the strokes that can no longer be undone, keeping replays short.
+    fn advance_base(&mut self, strokes: &[Rc<Stroke>]) {
+        if strokes.len() - self.base_len <= 2 * self.undo_reach {
+            return;
+        }
+        let target = strokes.len() - self.undo_reach;
+        let full = self.full();
+        let transform = self.transform(full);
+        let Some(mut base) = self.base.take().or_else(|| Pixmap::new(full.w, full.h)) else {
+            return;
+        };
+        for stroke in &strokes[self.base_len..target] {
+            render_stroke(&mut base.as_mut(), stroke, transform, None);
+            self.strokes_rasterized += 1;
+        }
+        self.base = Some(base);
+        self.base_len = target;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pixels::copy_rgba_to_argb8888;
     use ms_core::{AppController, SettingsData, ToolType};
 
-    fn paint(layer: &mut CanvasLayer, controller: &AppController, live: Option<&Stroke>) -> Pixmap {
-        let (w, h) = layer.physical_size();
-        let mut frame = Pixmap::new(w, h).unwrap();
-        layer.compose_frame(
-            &mut frame.as_mut(),
-            controller.strokes(),
-            live,
-            controller.is_visible(),
-        );
-        frame
+    const SIDE: u32 = 96;
+
+    fn layer(reach: usize) -> CanvasLayer {
+        let side = f64::from(SIDE);
+        CanvasLayer::with_undo_reach(Point::new(0.0, 0.0), side, side, 1.0, reach)
     }
 
-    fn reference(strokes: &[Stroke], size: u32) -> Pixmap {
-        let mut frame = Pixmap::new(size, size).unwrap();
-        render_strokes(&mut frame.as_mut(), strokes, Transform::identity());
-        frame
+    fn controller() -> AppController {
+        AppController::new(SettingsData::default())
+    }
+
+    fn draw(controller: &mut AppController, tool: ToolType, points: &[(f64, f64)]) {
+        let points = points.iter().map(|&(x, y)| Point::new(x, y)).collect();
+        controller.finalize_stroke(Stroke::new(tool, points, "#ff0000", 5.0));
+    }
+
+    fn paint_full(layer: &CanvasLayer, live: Option<&Stroke>) -> Vec<u8> {
+        let mut out = vec![0xAA; (SIDE * SIDE * 4) as usize];
+        layer.paint(live, PxRect::full(SIDE, SIDE), &mut out);
+        out
+    }
+
+    fn reference(strokes: &[Rc<Stroke>]) -> Vec<u8> {
+        let mut frame = Pixmap::new(SIDE, SIDE).unwrap();
+        for stroke in strokes {
+            render_stroke(&mut frame.as_mut(), stroke, Transform::identity(), None);
+        }
+        let mut out = vec![0; frame.data().len()];
+        copy_rgba_to_argb8888(frame.data(), &mut out);
+        out
+    }
+
+    /// Clipping a path moves its edges by rounding errors: a few edge pixels may be off by one
+    /// of the 16 coverage levels of `tiny-skia`.
+    fn assert_same(actual: &[u8], expected: &[u8]) {
+        let diffs: Vec<u8> = actual
+            .iter()
+            .zip(expected)
+            .map(|(a, b)| a.abs_diff(*b))
+            .filter(|diff| *diff > 1)
+            .collect();
+        assert!(diffs.iter().all(|diff| *diff <= 17), "{diffs:?}");
+        assert!(diffs.len() < actual.len() / 400, "{} differ", diffs.len());
     }
 
     #[test]
-    fn empty_canvas_holds_no_layer() {
-        let controller = AppController::new(SettingsData::default());
-        let mut layer = CanvasLayer::new(Point::new(0.0, 0.0), 64.0, 64.0, 1.0);
-        let _ = paint(&mut layer, &controller, None);
-        assert!(!layer.has_committed_layer());
-    }
+    fn empty_canvas_holds_no_pixels_and_clear_releases_them() {
+        let mut controller = controller();
+        let mut layer = layer(2);
+        assert_eq!(layer.sync(controller.strokes()), None);
+        assert!(!layer.holds_pixels());
 
-    #[test]
-    fn live_frames_reuse_committed_strokes_layer() {
-        let mut controller = AppController::new(SettingsData::default());
-        let mut layer = CanvasLayer::new(Point::new(0.0, 0.0), 64.0, 64.0, 1.0);
-        for y in [5.0, 10.0, 15.0] {
-            controller.finalize_stroke(Stroke::new(
-                ToolType::Pen,
-                vec![Point::new(5.0, y), Point::new(20.0, y)],
-                "#ff0000",
-                5.0,
-            ));
+        for i in 0..8 {
+            let y = 5.0 + 10.0 * f64::from(i);
+            draw(&mut controller, ToolType::Pen, &[(5.0, y), (80.0, y)]);
         }
-        layer.mark_history_changed();
+        layer.sync(controller.strokes());
+        assert!(layer.holds_pixels());
 
-        // Simulate 20 live frames
-        let mut live = Stroke::new(ToolType::Pen, vec![Point::new(5.0, 40.0)], "#ff0000", 5.0);
-        let mut last_img = Pixmap::new(64, 64).unwrap();
-        for x in 6..26 {
-            live.points.push(Point::new(f64::from(x), 40.0));
-            last_img = paint(&mut layer, &controller, Some(&live));
-        }
-        // Only 3 history strokes rasterized once across all 20 live frames!
-        assert_eq!(layer.strokes_rasterized, 3);
-        assert!(last_img.pixel(10, 5).unwrap().alpha() > 0);
-        assert!(last_img.pixel(20, 40).unwrap().alpha() > 0);
+        controller.clear_screen();
+        assert!(layer.sync(controller.strokes()).is_some());
+        assert!(!layer.holds_pixels());
 
-        // Committing appends only 1 stroke
-        controller.finalize_stroke(live);
-        layer.mark_history_changed();
-        let img = paint(&mut layer, &controller, None);
-        assert_eq!(layer.strokes_rasterized, 4);
-        assert!(img.pixel(20, 40).unwrap().alpha() > 0);
-
-        // Visibility toggle does not touch history
-        controller.toggle_visibility();
-        let hidden = paint(&mut layer, &controller, None);
-        assert_eq!(hidden.pixel(10, 5).unwrap().alpha(), 0);
-        controller.toggle_visibility();
-        let _ = paint(&mut layer, &controller, None);
-        assert_eq!(layer.strokes_rasterized, 4);
-
-        // Undo rebuilds 3 strokes
         controller.undo();
-        layer.mark_history_changed();
-        let img = paint(&mut layer, &controller, None);
-        assert_eq!(layer.strokes_rasterized, 7);
-        assert_eq!(img.pixel(20, 40).unwrap().alpha(), 0);
-        assert!(img.pixel(10, 15).unwrap().alpha() > 0);
+        layer.sync(controller.strokes());
+        assert_same(&paint_full(&layer, None), &reference(controller.strokes()));
     }
 
     #[test]
-    fn history_rebuilds_are_bounded_by_undo_reach() {
-        let reach = 2;
-        let mut controller = AppController::new(SettingsData::default());
-        let mut layer = CanvasLayer::with_undo_reach(Point::new(0.0, 0.0), 64.0, 64.0, 1.0, reach);
+    fn strokes_on_another_monitor_cost_nothing() {
+        let mut controller = controller();
+        let mut layer = layer(50);
+        draw(
+            &mut controller,
+            ToolType::Pen,
+            &[(500.0, 500.0), (600.0, 600.0)],
+        );
+        assert_eq!(layer.sync(controller.strokes()), None);
+        assert!(!layer.holds_pixels());
 
-        for i in 0..12 {
-            let y = 3.0 + 5.0 * f64::from(i);
-            let before = layer.strokes_rasterized;
-            controller.finalize_stroke(Stroke::new(
-                ToolType::Pen,
-                vec![Point::new(5.0, y), Point::new(60.0, y)],
-                "#ff0000",
-                3.0,
-            ));
-            layer.mark_history_changed();
-            let img = paint(&mut layer, &controller, None);
-            let delta = layer.strokes_rasterized - before;
-            assert!(delta <= reach + 2, "delta={delta}");
-            assert_eq!(img.data(), reference(controller.strokes(), 64).data());
+        draw(
+            &mut controller,
+            ToolType::Pen,
+            &[(10.0, 10.0), (20.0, 20.0)],
+        );
+        assert!(layer.sync(controller.strokes()).is_some());
+        assert_same(&paint_full(&layer, None), &reference(controller.strokes()));
+    }
+
+    #[test]
+    fn appending_paints_one_stroke_and_live_frames_paint_none() {
+        let mut controller = controller();
+        let mut layer = layer(50);
+        for y in [5.0, 15.0, 25.0] {
+            draw(&mut controller, ToolType::Pen, &[(5.0, y), (20.0, y)]);
         }
+        layer.sync(controller.strokes());
+        assert_eq!(layer.strokes_rasterized, 3);
 
-        for op in [0, 1, 2] {
+        let live = Stroke::new(
+            ToolType::Pen,
+            vec![Point::new(5.0, 40.0), Point::new(60.0, 40.0)],
+            "#ff0000",
+            5.0,
+        );
+        for _ in 0..20 {
+            assert_eq!(layer.sync(controller.strokes()), None);
+            paint_full(&layer, Some(&live));
+        }
+        assert_eq!(layer.strokes_rasterized, 3);
+
+        controller.finalize_stroke(live.clone());
+        let with_live = paint_full(&layer, Some(&live));
+        layer.sync(controller.strokes());
+        assert_eq!(layer.strokes_rasterized, 4);
+        assert_same(&paint_full(&layer, None), &with_live);
+    }
+
+    #[test]
+    fn undo_repaints_only_the_strokes_under_the_removed_one() {
+        let mut controller = controller();
+        let mut layer = layer(50);
+        for i in 0..6 {
+            let y = 5.0 + 15.0 * f64::from(i);
+            draw(&mut controller, ToolType::Pen, &[(5.0, y), (80.0, y)]);
+        }
+        draw(
+            &mut controller,
+            ToolType::Eraser,
+            &[(40.0, 2.0), (40.0, 25.0)],
+        );
+        layer.sync(controller.strokes());
+        assert_same(&paint_full(&layer, None), &reference(controller.strokes()));
+
+        let before = layer.strokes_rasterized;
+        controller.undo();
+        let dirty = layer.sync(controller.strokes()).unwrap();
+        assert!(dirty.w < 30 && dirty.h < 50, "{dirty:?}");
+        assert!(layer.strokes_rasterized - before <= 3);
+        assert_same(&paint_full(&layer, None), &reference(controller.strokes()));
+    }
+
+    #[test]
+    fn every_history_step_matches_a_full_render_with_bounded_work() {
+        let reach = 3;
+        let mut controller = controller();
+        let mut layer = layer(reach);
+        for i in 0..20 {
+            let y = 3.0 + 4.0 * f64::from(i);
             let before = layer.strokes_rasterized;
-            if op < 2 {
+            match i % 4 {
+                0 => draw(
+                    &mut controller,
+                    ToolType::Pen,
+                    &[(5.0, y), (90.0, 90.0 - y)],
+                ),
+                1 => draw(&mut controller, ToolType::Eraser, &[(y, 5.0), (y, 90.0)]),
+                2 => draw(
+                    &mut controller,
+                    ToolType::Circle,
+                    &[(y, 10.0), (90.0, 80.0)],
+                ),
+                _ => draw(
+                    &mut controller,
+                    ToolType::Smooth,
+                    &[(5.0, y), (50.0, 90.0), (90.0, y)],
+                ),
+            }
+            layer.sync(controller.strokes());
+            assert!(layer.strokes_rasterized - before <= reach + 2);
+            assert_same(&paint_full(&layer, None), &reference(controller.strokes()));
+        }
+        for undo in [true, true, false, true, true, false, false, false] {
+            let before = layer.strokes_rasterized;
+            if undo {
                 controller.undo();
             } else {
                 controller.redo();
             }
-            layer.mark_history_changed();
-            let img = paint(&mut layer, &controller, None);
-            let delta = layer.strokes_rasterized - before;
-            assert!(delta <= 2 * reach, "delta={delta}");
-            assert_eq!(img.data(), reference(controller.strokes(), 64).data());
+            layer.sync(controller.strokes());
+            assert!(layer.strokes_rasterized - before <= 2 * reach);
+            assert_same(&paint_full(&layer, None), &reference(controller.strokes()));
         }
+    }
 
-        let before = layer.strokes_rasterized;
-        controller.clear_screen();
-        layer.mark_history_changed();
-        let _ = paint(&mut layer, &controller, None);
-        assert_eq!(layer.strokes_rasterized - before, 0);
-        assert!(!layer.has_committed_layer());
+    #[test]
+    fn partial_paint_leaves_the_rest_of_the_buffer_alone() {
+        let mut controller = controller();
+        let mut layer = layer(50);
+        draw(&mut controller, ToolType::Pen, &[(5.0, 50.0), (90.0, 50.0)]);
+        layer.sync(controller.strokes());
+        let mut out = vec![0xAA; (SIDE * SIDE * 4) as usize];
+        let rect = PxRect {
+            x: 40,
+            y: 45,
+            w: 10,
+            h: 10,
+        };
+        layer.paint(None, rect, &mut out);
+        let full = paint_full(&layer, None);
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let i = ((y * SIDE + x) * 4) as usize;
+                let inside = (40..50).contains(&x) && (45..55).contains(&y);
+                let expected = if inside {
+                    &full[i..i + 4]
+                } else {
+                    &[0xAA; 4][..]
+                };
+                assert_eq!(&out[i..i + 4], expected);
+            }
+        }
+    }
 
-        let before = layer.strokes_rasterized;
-        controller.undo();
-        layer.mark_history_changed();
-        let img = paint(&mut layer, &controller, None);
-        assert!(layer.strokes_rasterized - before <= 2 * reach);
-        assert_eq!(img.data(), reference(controller.strokes(), 64).data());
+    #[test]
+    fn fractional_scale_and_offset_monitors_map_strokes_correctly() {
+        let mut controller = controller();
+        let mut layer = CanvasLayer::new(Point::new(1920.0, 100.0), 64.0, 64.0, 1.5);
+        draw(
+            &mut controller,
+            ToolType::Pen,
+            &[(1940.0, 110.0), (1940.0, 150.0)],
+        );
+        let dirty = layer.sync(controller.strokes()).unwrap();
+        assert!(dirty.x <= 30 && dirty.x + dirty.w >= 31);
+        let mut out = vec![0; 96 * 96 * 4];
+        layer.paint(None, PxRect::full(96, 96), &mut out);
+        let alpha = |x: usize, y: usize| out[(y * 96 + x) * 4 + 3];
+        assert_eq!(alpha(30, 40), 255);
+        assert_eq!(alpha(60, 40), 0);
+        assert!(layer.set_geometry(Point::new(1920.0, 100.0), 64.0, 64.0, 2.0));
+        assert!(!layer.holds_pixels());
     }
 }

@@ -1,12 +1,12 @@
-//! Pixel-exact Dark Neumorphism chrome renderer for `ControlPanel` and `FloatingPalette`.
+//! Dark Neumorphism renderer for the toolbar, the floating palette and the tooltips.
 //!
-//! Matches `Theme.qml`, `ControlPanel.qml`, `FloatingPalette.qml`, `NeuIconButton.qml`,
-//! `RaisedSurface.qml`, `InsetSurface.qml`, `StatusIndicator.qml`, and `AccentGlow.qml`.
+//! The pulsing status dot is drawn separately ([`ChromeRenderer::draw_status_dot`]) so that its
+//! animation never re-rasterizes the rest of the toolbar.
 
 use std::collections::HashMap;
-use std::path::Path as FsPath;
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
+use ms_core::Point;
 use ms_core::layout::Rect as LRect;
 use ms_core::{COLOR_PRESETS, ControlHitTarget, ControlPanelLayout, ToolType};
 use resvg::usvg;
@@ -15,9 +15,10 @@ use tiny_skia::{
     Rect, Stroke, Transform,
 };
 
+use crate::pixels::PxRect;
 use crate::stroke_renderer::parse_hex_color;
 
-// Embedded SVG icons (zero runtime filesystem dependency!)
+// Embedded so the binary does not depend on installed assets.
 const SVG_LOGO: &[u8] = include_bytes!("../../../assets/icons/toolbar/logo.svg");
 const SVG_PEN: &[u8] = include_bytes!("../../../assets/icons/toolbar/pen.svg");
 const SVG_ERASER: &[u8] = include_bytes!("../../../assets/icons/toolbar/eraser.svg");
@@ -30,7 +31,6 @@ const SVG_UNDO: &[u8] = include_bytes!("../../../assets/icons/toolbar/undo.svg")
 const SVG_REDO: &[u8] = include_bytes!("../../../assets/icons/toolbar/redo.svg");
 const SVG_TRASH: &[u8] = include_bytes!("../../../assets/icons/toolbar/trash.svg");
 
-// Canonical Theme.qml tokens
 fn surface_color() -> Color {
     Color::from_rgba8(0x14, 0x14, 0x14, 0xff)
 }
@@ -41,6 +41,15 @@ const TEXT_PRIMARY: (u8, u8, u8) = (0xe1, 0xe1, 0xe1);
 const TEXT_DIM: (u8, u8, u8) = (0x5a, 0x5a, 0x5a);
 const ACCENT_RGB: (u8, u8, u8) = (0xff, 0x66, 0x00);
 const ACCENT_BORDER_OPACITY: f32 = 0.58;
+
+const STATUS_DOT_DIAMETER: f64 = 10.0;
+const STATUS_DOT_GLOW: f64 = 16.0;
+/// Center of the status dot inside the floating palette.
+pub const FLOATING_DOT_CENTER: Point = Point { x: 47.0, y: 47.0 };
+
+pub const TOOLTIP_HEIGHT: f64 = 26.0;
+const TOOLTIP_PADDING: f64 = 10.0;
+const TOOLTIP_FONT_PX: f32 = 11.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum IconId {
@@ -105,7 +114,6 @@ enum ShadowVariant {
 
 #[derive(Debug, Clone)]
 pub struct ControlRenderState<'a> {
-    pub drawing_active: bool,
     pub annotations_visible: bool,
     pub can_undo: bool,
     pub can_redo: bool,
@@ -115,18 +123,14 @@ pub struct ControlRenderState<'a> {
     pub color_available: bool,
     pub hovered: Option<ControlHitTarget>,
     pub pressed: Option<ControlHitTarget>,
-    /// Pulsing alpha `[0.55..=1.0]` for active StatusIndicator dot.
-    pub pulse_alpha: f32,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct FloatingRenderState {
-    pub drawing_active: bool,
-    pub pulse_alpha: f32,
-}
+/// `(icon, side in pixels, tint)`.
+type IconKey = (IconId, u32, Option<(u8, u8, u8)>);
 
 pub struct ChromeRenderer {
     trees: HashMap<IconId, usvg::Tree>,
+    icon_cache: HashMap<IconKey, Pixmap>,
     shadow_cache: HashMap<ShadowKey, (Pixmap, i32)>,
     font: Option<FontVec>,
 }
@@ -154,19 +158,26 @@ impl ChromeRenderer {
             IconId::Redo,
             IconId::Trash,
         ] {
-            if let Ok(tree) = usvg::Tree::from_data(icon.bytes(), &opt) {
-                trees.insert(icon, tree);
+            match usvg::Tree::from_data(icon.bytes(), &opt) {
+                Ok(tree) => {
+                    trees.insert(icon, tree);
+                }
+                Err(err) => tracing::error!("Icona {icon:?} non valida: {err}"),
             }
         }
-        let font = load_noto_sans_font();
+        let font = load_font();
+        if font.is_none() {
+            tracing::warn!("Nessun font trovato: etichette e tooltip non verranno mostrati");
+        }
         Self {
             trees,
+            icon_cache: HashMap::new(),
             shadow_cache: HashMap::new(),
             font,
         }
     }
 
-    /// Renders the `104 × H` ControlPanel into `target` (which must be sized `ceil(104*scale) × ceil(H*scale)`).
+    /// Renders the toolbar, except for its status dot.
     pub fn render_control_panel(
         &mut self,
         target: &mut PixmapMut<'_>,
@@ -226,21 +237,8 @@ impl ChromeRenderer {
             self.draw_svg_icon(target, IconId::Logo, r, 30.0, None, 1.0, scale, clip_ref);
         }
 
-        // 3. Drawing toggle pill (36x24, radius 12, InsetSurface + StatusIndicator)
-        {
-            let r = layout.drawing_toggle_rect;
-            draw_inset_surface(target, r, 12.0, scale, clip_ref);
-            self.draw_status_indicator(
-                target,
-                r.center().x as f32,
-                r.center().y as f32,
-                10.0,
-                state.drawing_active,
-                state.pulse_alpha,
-                scale,
-                clip_ref,
-            );
-        }
+        // 3. Drawing toggle pill
+        draw_inset_surface(target, layout.drawing_toggle_rect, 12.0, scale, clip_ref);
 
         // 4. Divider 1
         let col_x = layout.slider_rect.x;
@@ -318,14 +316,17 @@ impl ChromeRenderer {
         draw_divider(target, col_x, layout.divider3_y, col_w, scale, clip_ref);
 
         // 9. "SIZE" label + slider
+        let label = TextStyle {
+            logical_px: 10.2,
+            letter_spacing: 0.8,
+            rgb: TEXT_DIM,
+        };
+        let center = layout.size_label_center;
         self.draw_centered_text(
             target,
             "SIZE",
-            layout.size_label_center.x as f32,
-            layout.size_label_center.y as f32 + 2.0,
-            8.5,
-            0.8,
-            TEXT_DIM,
+            Point::new(center.x, center.y + 2.0),
+            label,
             scale,
             clip_ref,
         );
@@ -368,16 +369,15 @@ impl ChromeRenderer {
         }
     }
 
-    /// Renders the `58 × 58` FloatingPalette into `target`.
+    /// Renders the floating palette, except for its status dot.
     pub fn render_floating_palette(
         &mut self,
         target: &mut PixmapMut<'_>,
-        state: FloatingRenderState,
+        drawing_active: bool,
         scale: f32,
     ) {
         target.data_mut().fill(0);
 
-        // Centered 40x40 RaisedSurface (radius 20) inside 58x58 host
         let plate = LRect::new(9.0, 9.0, 40.0, 40.0);
         self.draw_shadow(
             target,
@@ -390,24 +390,76 @@ impl ChromeRenderer {
         );
         fill_round_rect(target, plate, 20.0, surface_color(), scale, None);
 
-        if state.drawing_active {
+        if drawing_active {
             stroke_round_rect(target, plate, 20.0, 1.0, accent_color(), scale, None);
         }
-
-        // Centered 22x22 logo.svg
         self.draw_svg_icon(target, IconId::Logo, plate, 22.0, None, 1.0, scale, None);
+    }
 
-        // Bottom-right StatusIndicator (12x12, anchors right/bottom margin -4 -> box at x=41..53, y=41..53, center=47,47)
-        self.draw_status_indicator(
+    /// Area touched by a status dot centered on `center`, glow included.
+    pub fn status_dot_bounds(center: Point) -> LRect {
+        let reach = STATUS_DOT_DIAMETER * 0.5 + STATUS_DOT_GLOW;
+        LRect::new(center.x - reach, center.y - reach, 2.0 * reach, 2.0 * reach)
+    }
+
+    /// Draws a status dot centered on `center` into `tile`, which shows the `tile_rect` pixels
+    /// of the surface. `pulse` is `Some(alpha)` while drawing is active.
+    pub fn draw_status_dot(
+        &mut self,
+        tile: &mut PixmapMut<'_>,
+        tile_rect: PxRect,
+        center: Point,
+        pulse: Option<f32>,
+        scale: f32,
+    ) {
+        let radius = STATUS_DOT_DIAMETER * 0.5;
+        let dot = LRect::new(
+            center.x - radius - f64::from(tile_rect.x) / f64::from(scale),
+            center.y - radius - f64::from(tile_rect.y) / f64::from(scale),
+            STATUS_DOT_DIAMETER,
+            STATUS_DOT_DIAMETER,
+        );
+        let radius = radius as f32;
+        let color = if let Some(alpha) = pulse {
+            self.draw_shadow(
+                tile,
+                dot,
+                radius,
+                ShadowVariant::DotGlow,
+                scale,
+                alpha,
+                None,
+            );
+            with_alpha(accent_color(), alpha)
+        } else {
+            Color::from_rgba8(TEXT_DIM.0, TEXT_DIM.1, TEXT_DIM.2, 255)
+        };
+        fill_round_rect(tile, dot, radius, color, scale, None);
+    }
+
+    /// Logical width of a tooltip showing `text`, or `None` without a usable font.
+    pub fn tooltip_width(&self, text: &str) -> Option<f64> {
+        let font = self.font.as_ref()?;
+        let width = text_width(font, text, TOOLTIP_TEXT, 1.0);
+        Some((f64::from(width) + 2.0 * TOOLTIP_PADDING).ceil())
+    }
+
+    /// Renders a tooltip filling `target`.
+    pub fn render_tooltip(&self, target: &mut PixmapMut<'_>, text: &str, width: f64, scale: f32) {
+        target.data_mut().fill(0);
+        let rect = LRect::new(0.0, 0.0, width, TOOLTIP_HEIGHT);
+        fill_round_rect(target, rect, 8.0, surface_color(), scale, None);
+        stroke_round_rect(
             target,
-            47.0,
-            47.0,
-            10.0,
-            state.drawing_active,
-            state.pulse_alpha,
+            rect,
+            8.0,
+            1.0,
+            with_alpha(accent_color(), ACCENT_BORDER_OPACITY),
             scale,
             None,
         );
+        let baseline = Point::new(width * 0.5, TOOLTIP_HEIGHT * 0.5 + 4.0);
+        self.draw_centered_text(target, text, baseline, TOOLTIP_TEXT, scale, None);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -500,56 +552,6 @@ impl ChromeRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_status_indicator(
-        &mut self,
-        target: &mut PixmapMut<'_>,
-        cx: f32,
-        cy: f32,
-        diameter: f32,
-        active: bool,
-        pulse_alpha: f32,
-        scale: f32,
-        clip: Option<&Mask>,
-    ) {
-        let r = diameter * 0.5;
-        let dot_rect = LRect::new(
-            f64::from(cx - r),
-            f64::from(cy - r),
-            f64::from(diameter),
-            f64::from(diameter),
-        );
-        if active {
-            let alpha = pulse_alpha.clamp(0.55, 1.0);
-            self.draw_shadow(
-                target,
-                dot_rect,
-                r,
-                ShadowVariant::DotGlow,
-                scale,
-                alpha,
-                clip,
-            );
-            fill_round_rect(
-                target,
-                dot_rect,
-                r,
-                with_alpha(accent_color(), alpha),
-                scale,
-                clip,
-            );
-        } else {
-            fill_round_rect(
-                target,
-                dot_rect,
-                r,
-                Color::from_rgba8(TEXT_DIM.0, TEXT_DIM.1, TEXT_DIM.2, 255),
-                scale,
-                clip,
-            );
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn draw_shadow(
         &mut self,
         target: &mut PixmapMut<'_>,
@@ -585,7 +587,7 @@ impl ChromeRenderer {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_svg_icon(
-        &self,
+        &mut self,
         target: &mut PixmapMut<'_>,
         icon: IconId,
         container: LRect,
@@ -595,38 +597,14 @@ impl ChromeRenderer {
         scale: f32,
         clip: Option<&Mask>,
     ) {
+        let px_size = (icon_logical_size * scale).round().max(1.0) as u32;
         let Some(tree) = self.trees.get(&icon) else {
             return;
         };
-        let px_size = (icon_logical_size * scale).round().max(1.0) as u32;
-        let Some(mut tmp) = Pixmap::new(px_size, px_size) else {
-            return;
-        };
-
-        let tree_size = tree.size();
-        let sx = px_size as f32 / tree_size.width().max(1.0);
-        let sy = px_size as f32 / tree_size.height().max(1.0);
-        let s = sx.min(sy);
-        let tx = (px_size as f32 - tree_size.width() * s) * 0.5;
-        let ty = (px_size as f32 - tree_size.height() * s) * 0.5;
-        resvg::render(
-            tree,
-            Transform::from_scale(s, s).post_translate(tx, ty),
-            &mut tmp.as_mut(),
-        );
-
-        if let Some((tr, tg, tb)) = tint_rgb {
-            for px in tmp.data_mut().as_chunks_mut::<4>().0 {
-                let a = px[3];
-                if a == 0 {
-                    continue;
-                }
-                let af = f32::from(a) / 255.0;
-                px[0] = (f32::from(tr) * af + 0.5) as u8;
-                px[1] = (f32::from(tg) * af + 0.5) as u8;
-                px[2] = (f32::from(tb) * af + 0.5) as u8;
-            }
-        }
+        let bitmap = self
+            .icon_cache
+            .entry((icon, px_size, tint_rgb))
+            .or_insert_with(|| rasterize_icon(tree, px_size, tint_rgb));
 
         let cx = container.center().x as f32 * scale;
         let cy = container.center().y as f32 * scale;
@@ -637,46 +615,35 @@ impl ChromeRenderer {
             blend_mode: BlendMode::SourceOver,
             quality: tiny_skia::FilterQuality::Nearest,
         };
-        target.draw_pixmap(x, y, tmp.as_ref(), &paint, Transform::identity(), clip);
+        target.draw_pixmap(x, y, bitmap.as_ref(), &paint, Transform::identity(), clip);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Draws `text` horizontally centered on `baseline`.
     fn draw_centered_text(
         &self,
         target: &mut PixmapMut<'_>,
         text: &str,
-        cx: f32,
-        baseline_y: f32,
-        logical_px: f32,
-        letter_spacing: f32,
-        rgb: (u8, u8, u8),
+        baseline: Point,
+        style: TextStyle,
         scale: f32,
         clip: Option<&Mask>,
     ) {
         let Some(font) = &self.font else {
             return;
         };
-        let px_scale = PxScale::from(logical_px * scale * 1.2);
+        let px_scale = PxScale::from(style.logical_px * scale);
         let scaled = font.as_scaled(px_scale);
-        let spacing = letter_spacing * scale;
+        let spacing = style.letter_spacing * scale;
+        let rgb = style.rgb;
+        let total_w = text_width(font, text, style, scale);
 
-        let mut total_w = 0.0f32;
-        let chars: Vec<char> = text.chars().collect();
-        for (i, &ch) in chars.iter().enumerate() {
-            let gid = scaled.glyph_id(ch);
-            total_w += scaled.h_advance(gid);
-            if i + 1 < chars.len() {
-                total_w += spacing;
-            }
-        }
-
-        let mut pen_x = cx * scale - total_w * 0.5;
-        let pen_y = baseline_y * scale;
+        let mut pen_x = baseline.x as f32 * scale - total_w * 0.5;
+        let pen_y = baseline.y as f32 * scale;
         let target_w = target.width() as i32;
         let target_h = target.height() as i32;
         let clip_data = clip.map(|m| m.data());
 
-        for (i, &ch) in chars.iter().enumerate() {
+        for ch in text.chars() {
             let gid = scaled.glyph_id(ch);
             let glyph = gid.with_scale_and_position(px_scale, point(pen_x, pen_y));
             if let Some(outlined) = font.outline_glyph(glyph) {
@@ -705,31 +672,79 @@ impl ChromeRenderer {
                     dst[3] = ((255.0 * sa + f32::from(dst[3]) * inv).clamp(0.0, 255.0)) as u8;
                 });
             }
-            pen_x += scaled.h_advance(gid);
-            if i + 1 < chars.len() {
-                pen_x += spacing;
-            }
+            pen_x += scaled.h_advance(gid) + spacing;
         }
     }
 }
 
-fn load_noto_sans_font() -> Option<FontVec> {
+#[derive(Debug, Clone, Copy)]
+struct TextStyle {
+    logical_px: f32,
+    letter_spacing: f32,
+    rgb: (u8, u8, u8),
+}
+
+const TOOLTIP_TEXT: TextStyle = TextStyle {
+    logical_px: TOOLTIP_FONT_PX * 1.2,
+    letter_spacing: 0.0,
+    rgb: TEXT_PRIMARY,
+};
+
+fn text_width(font: &FontVec, text: &str, style: TextStyle, scale: f32) -> f32 {
+    let scaled = font.as_scaled(PxScale::from(style.logical_px * scale));
+    let spacing = style.letter_spacing * scale;
+    let advance: f32 = text
+        .chars()
+        .map(|ch| scaled.h_advance(scaled.glyph_id(ch)) + spacing)
+        .sum();
+    (advance - spacing).max(0.0)
+}
+
+fn load_font() -> Option<FontVec> {
+    // Arch, Debian/Ubuntu and Fedora locations.
     const CANDIDATES: &[&str] = &[
         "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
         "/usr/share/fonts/noto/NotoSans-Medium.ttf",
         "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-SemiBold.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
     ];
-    for path in CANDIDATES {
-        if FsPath::new(path).exists()
-            && let Ok(bytes) = std::fs::read(path)
-            && let Ok(font) = FontVec::try_from_vec(bytes)
-        {
-            return Some(font);
+    CANDIDATES.iter().find_map(|path| {
+        let bytes = std::fs::read(path).ok()?;
+        FontVec::try_from_vec(bytes).ok()
+    })
+}
+
+fn rasterize_icon(tree: &usvg::Tree, px_size: u32, tint: Option<(u8, u8, u8)>) -> Pixmap {
+    let mut bitmap = Pixmap::new(px_size, px_size).expect("non-zero icon size");
+    let size = tree.size();
+    let side = px_size as f32;
+    let s = (side / size.width().max(1.0)).min(side / size.height().max(1.0));
+    let tx = (side - size.width() * s) * 0.5;
+    let ty = (side - size.height() * s) * 0.5;
+    resvg::render(
+        tree,
+        Transform::from_scale(s, s).post_translate(tx, ty),
+        &mut bitmap.as_mut(),
+    );
+    if let Some((r, g, b)) = tint {
+        for px in bitmap.data_mut().as_chunks_mut::<4>().0 {
+            let alpha = f32::from(px[3]) / 255.0;
+            px[0] = (f32::from(r) * alpha + 0.5) as u8;
+            px[1] = (f32::from(g) * alpha + 0.5) as u8;
+            px[2] = (f32::from(b) * alpha + 0.5) as u8;
         }
     }
-    None
+    bitmap
 }
 
 fn with_alpha(c: Color, alpha: f32) -> Color {
@@ -802,7 +817,7 @@ fn stroke_round_rect(
     scale: f32,
     clip: Option<&Mask>,
 ) {
-    // Inset by width/2 so border stays inside `rect`, matching Qt Quick Rectangle border.
+    // Inset by width/2 so border stays inside `rect`.
     let inset = f64::from(width) * 0.5;
     let inner = LRect::new(
         rect.x + inset,
@@ -829,7 +844,7 @@ fn stroke_round_rect(
     );
 }
 
-/// Exact 4-edge inner bevel from `InsetSurface.qml`.
+/// Plate with a 4-edge inner bevel.
 fn draw_inset_surface(
     target: &mut PixmapMut<'_>,
     rect: LRect,
@@ -838,7 +853,7 @@ fn draw_inset_surface(
     clip: Option<&Mask>,
 ) {
     fill_round_rect(target, rect, radius, surface_color(), scale, clip);
-    if rect.w <= 6.0 || rect.h <= 6.0 {
+    if rect.w < 6.0 || rect.h < 6.0 {
         return;
     }
     let m = 2.0;
@@ -1043,40 +1058,119 @@ fn rasterize_shadow(
 mod tests {
     use super::*;
 
-    #[test]
-    fn renders_control_panel_and_floating_palette_without_panic() {
-        let mut renderer = ChromeRenderer::new();
+    const STATE: ControlRenderState<'_> = ControlRenderState {
+        annotations_visible: true,
+        can_undo: false,
+        can_redo: false,
+        current_tool: ToolType::Rect,
+        current_color: "#ff0000",
+        current_size: 100.0,
+        color_available: true,
+        hovered: None,
+        pressed: None,
+    };
+
+    fn render_panel(state: &ControlRenderState<'_>) -> (Pixmap, ControlPanelLayout) {
         let layout = ControlPanelLayout::compute(1080.0, 0.0);
         let mut pixmap =
             Pixmap::new(layout.panel_width as u32, layout.panel_height as u32).unwrap();
-        let state = ControlRenderState {
-            drawing_active: false,
-            annotations_visible: true,
-            can_undo: false,
-            can_redo: false,
-            current_tool: ToolType::Rect,
-            current_color: "#ff0000",
-            current_size: 100.0,
-            color_available: true,
-            hovered: None,
-            pressed: None,
-            pulse_alpha: 1.0,
-        };
-        renderer.render_control_panel(&mut pixmap.as_mut(), &layout, &state, 1.0);
-        // Center of toolbar should be opaque dark surface
-        assert!(pixmap.pixel(52, 200).unwrap().alpha() > 0);
-        // Outside rounded corner (top-left of 104xH host, inside 12px margin) should be transparent
-        assert_eq!(pixmap.pixel(2, 2).unwrap().alpha(), 0);
+        ChromeRenderer::new().render_control_panel(&mut pixmap.as_mut(), &layout, state, 1.0);
+        (pixmap, layout)
+    }
 
-        let mut float_pm = Pixmap::new(58, 58).unwrap();
-        renderer.render_floating_palette(
-            &mut float_pm.as_mut(),
-            FloatingRenderState {
-                drawing_active: true,
-                pulse_alpha: 0.9,
-            },
-            1.0,
+    fn differs_inside(a: &Pixmap, b: &Pixmap, rect: LRect) -> bool {
+        (rect.y as u32..(rect.y + rect.h) as u32).any(|y| {
+            (rect.x as u32..(rect.x + rect.w) as u32).any(|x| a.pixel(x, y) != b.pixel(x, y))
+        })
+    }
+
+    #[test]
+    fn panel_is_an_opaque_pill_with_transparent_corners() {
+        let (panel, _) = render_panel(&STATE);
+        assert_eq!(panel.pixel(52, 200).unwrap().alpha(), 255);
+        assert_eq!(panel.pixel(2, 2).unwrap().alpha(), 0);
+    }
+
+    #[test]
+    fn every_state_change_is_visible_on_its_own_control() {
+        let (before, layout) = render_panel(&STATE);
+        let (selected, _) = render_panel(&ControlRenderState {
+            current_tool: ToolType::Pen,
+            ..STATE
+        });
+        assert!(differs_inside(
+            &before,
+            &selected,
+            layout.tool_rects[ToolType::Pen.index()].1
+        ));
+        assert!(!differs_inside(&before, &selected, layout.undo_rect));
+
+        let (undoable, _) = render_panel(&ControlRenderState {
+            can_undo: true,
+            ..STATE
+        });
+        assert!(differs_inside(&before, &undoable, layout.undo_rect));
+
+        let (recolored, _) = render_panel(&ControlRenderState {
+            current_color: COLOR_PRESETS[3],
+            ..STATE
+        });
+        assert!(differs_inside(&before, &recolored, layout.color_rects[3]));
+    }
+
+    #[test]
+    fn slider_track_stands_out_from_the_panel() {
+        let (panel, layout) = render_panel(&STATE);
+        let track = layout.slider_track_rect;
+        let x = track.x as u32 + 10;
+        let background = panel.pixel(x, layout.slider_rect.y as u32 + 2);
+        let has_contrast =
+            (track.y as u32..(track.y + track.h) as u32).any(|y| panel.pixel(x, y) != background);
+        assert!(has_contrast);
+    }
+
+    #[test]
+    fn status_dot_stays_inside_its_bounds_and_matches_in_a_tile() {
+        let mut renderer = ChromeRenderer::new();
+        let mut full = Pixmap::new(104, 104).unwrap();
+        let center = Point::new(52.0, 52.0);
+        let rect = PxRect::full(104, 104);
+        renderer.draw_status_dot(&mut full.as_mut(), rect, center, Some(1.0), 1.0);
+        let bounds = ChromeRenderer::status_dot_bounds(center);
+        for y in 0..104 {
+            for x in 0..104 {
+                if !bounds.contains(f64::from(x) + 0.5, f64::from(y) + 0.5) {
+                    assert_eq!(full.pixel(x, y).unwrap().alpha(), 0);
+                }
+            }
+        }
+        let tile_rect = PxRect {
+            x: 40,
+            y: 40,
+            w: 24,
+            h: 24,
+        };
+        let mut tile = Pixmap::new(24, 24).unwrap();
+        renderer.draw_status_dot(&mut tile.as_mut(), tile_rect, center, Some(1.0), 1.0);
+        assert_eq!(tile.pixel(12, 12), full.pixel(52, 52));
+        assert_eq!(tile.pixel(3, 12), full.pixel(43, 52));
+    }
+
+    #[test]
+    fn tooltip_fits_its_text() {
+        let renderer = ChromeRenderer::new();
+        let Some(width) = renderer.tooltip_width("Cancella schermo · Shift+F9") else {
+            return; // No font installed on this machine.
+        };
+        assert!(renderer.tooltip_width("Penna").unwrap() < width);
+        let mut tip = Pixmap::new(width as u32, TOOLTIP_HEIGHT as u32).unwrap();
+        renderer.render_tooltip(&mut tip.as_mut(), "Cancella schermo · Shift+F9", width, 1.0);
+        let bright = |x: u32| (5..21).any(|y| tip.pixel(x, y).unwrap().red() > 0x80);
+        let margin = TOOLTIP_PADDING as u32 - 2;
+        assert!(
+            (2..margin).all(|x| !bright(x)),
+            "text overflows on the left"
         );
-        assert!(float_pm.pixel(29, 29).unwrap().alpha() > 0);
+        assert!((margin..width as u32 - margin).any(bright), "no text drawn");
     }
 }

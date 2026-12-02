@@ -29,7 +29,7 @@ impl ksni::Tray for MagicScribeTray {
     }
 
     fn title(&self) -> String {
-        AppMeta::DISPLAY_NAME.to_owned()
+        AppMeta::NAME.to_owned()
     }
 
     fn icon_name(&self) -> String {
@@ -86,7 +86,7 @@ impl ksni::Tray for MagicScribeTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Esci da MagicScribe".to_owned(),
+                label: format!("Esci da {}", AppMeta::NAME),
                 activate: Box::new(|this: &mut Self| (this.callback)(TrayAction::Quit)),
                 ..Default::default()
             }

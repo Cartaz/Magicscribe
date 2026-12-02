@@ -1,4 +1,4 @@
-//! HiDPI double-ring circular eraser cursor rasterizer (`ui/quick/overlay_surface.py`).
+//! HiDPI double-ring circular eraser cursor rasterizer.
 
 use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 

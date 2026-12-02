@@ -17,6 +17,32 @@ pub struct LogicalRect {
 }
 
 impl LogicalRect {
+    /// Bounding box of `points`, grown by `pad` on every side.
+    pub fn around(points: impl IntoIterator<Item = Point>, pad: f64) -> Option<Self> {
+        let mut points = points.into_iter();
+        let first = points.next()?;
+        let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
+        for p in points {
+            x0 = x0.min(p.x);
+            y0 = y0.min(p.y);
+            x1 = x1.max(p.x);
+            y1 = y1.max(p.y);
+        }
+        Some(Self {
+            x: x0 - pad,
+            y: y0 - pad,
+            w: (x1 - x0) + 2.0 * pad,
+            h: (y1 - y0) + 2.0 * pad,
+        })
+    }
+
+    pub fn intersects(&self, other: &Self) -> bool {
+        self.x < other.x + other.w
+            && other.x < self.x + self.w
+            && self.y < other.y + other.h
+            && other.y < self.y + self.h
+    }
+
     pub fn union(self, other: Self) -> Self {
         let x0 = self.x.min(other.x);
         let y0 = self.y.min(other.y);
@@ -48,44 +74,31 @@ pub fn parse_hex_color(color_str: &str) -> Color {
     Color::BLACK
 }
 
+/// Distance from a stroke's points that its ink (plus antialiasing) can reach.
+pub fn stroke_pad(size: f64) -> f64 {
+    size * 0.5 + 4.0
+}
+
 /// Computes the global logical bounding box of a stroke (including stroke width + AA margin).
 pub fn stroke_bounds(stroke: &Stroke) -> Option<LogicalRect> {
-    if stroke.points.is_empty() {
-        return None;
-    }
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for pt in &stroke.points {
-        min_x = min_x.min(pt.x);
-        min_y = min_y.min(pt.y);
-        max_x = max_x.max(pt.x);
-        max_y = max_y.max(pt.y);
-    }
-    let pad = stroke.size * 0.5 + 4.0;
-    Some(LogicalRect {
-        x: min_x - pad,
-        y: min_y - pad,
-        w: (max_x - min_x) + 2.0 * pad,
-        h: (max_y - min_y) + 2.0 * pad,
-    })
+    LogicalRect::around(stroke.points.iter().copied(), stroke_pad(stroke.size))
 }
 
-pub fn render_strokes(pixmap: &mut PixmapMut<'_>, strokes: &[Stroke], transform: Transform) {
-    for stroke in strokes {
-        render_stroke(pixmap, stroke, transform);
-    }
-}
-
-pub fn render_stroke(pixmap: &mut PixmapMut<'_>, stroke: &Stroke, transform: Transform) {
+/// Renders `stroke`. With a `clip` (global logical coordinates), parts that cannot touch it
+/// are skipped; callers still have to restrict the pixels they keep to that area.
+pub fn render_stroke(
+    pixmap: &mut PixmapMut<'_>,
+    stroke: &Stroke,
+    transform: Transform,
+    clip: Option<LogicalRect>,
+) {
     if stroke.points.is_empty() {
         return;
     }
     match stroke.tool_type {
-        ToolType::Eraser => render_eraser(pixmap, stroke, transform),
-        ToolType::Pen => render_freehand(pixmap, stroke, transform),
-        ToolType::Smooth => render_smooth(pixmap, stroke, transform),
+        ToolType::Eraser => render_eraser(pixmap, stroke, transform, clip),
+        ToolType::Pen => render_freehand(pixmap, stroke, transform, clip),
+        ToolType::Smooth => render_smooth(pixmap, stroke, transform, clip),
         ToolType::Line => render_line(pixmap, stroke, transform),
         ToolType::Rect => render_rect(pixmap, stroke, transform),
         ToolType::Circle => render_circle(pixmap, stroke, transform),
@@ -115,18 +128,34 @@ fn draw_dot(
 
 const STROKE_CHUNK_SEGMENTS: usize = 16;
 
+fn touches_clip(
+    points: impl IntoIterator<Item = Point>,
+    pad: f64,
+    clip: Option<LogicalRect>,
+) -> bool {
+    clip.is_none_or(|clip| {
+        LogicalRect::around(points, pad).is_some_and(|bounds| bounds.intersects(&clip))
+    })
+}
+
 fn stroke_polyline_chunked(
     pixmap: &mut PixmapMut<'_>,
     points: &[Point],
     paint: &Paint<'_>,
     sk_stroke: &SkStroke,
     transform: Transform,
+    clip: Option<LogicalRect>,
 ) {
-    // Chunking long polylines keeps tiny-skia's analytic edge table tiny and O(N)
-    // instead of sorting thousands of overlapping full-screen edges at once.
+    // Short chunks let a clipped repaint skip the parts of a long stroke it cannot touch.
+    let pad = stroke_pad(f64::from(sk_stroke.width));
     let mut start = 0;
     while start + 1 < points.len() {
         let end = (start + STROKE_CHUNK_SEGMENTS).min(points.len() - 1);
+        let chunk = &points[start..=end];
+        if !touches_clip(chunk.iter().copied(), pad, clip) {
+            start = end;
+            continue;
+        }
         let mut pb = PathBuilder::new();
         pb.move_to(points[start].x as f32, points[start].y as f32);
         for pt in &points[start + 1..=end] {
@@ -139,7 +168,12 @@ fn stroke_polyline_chunked(
     }
 }
 
-fn render_freehand(pixmap: &mut PixmapMut<'_>, stroke: &Stroke, transform: Transform) {
+fn render_freehand(
+    pixmap: &mut PixmapMut<'_>,
+    stroke: &Stroke,
+    transform: Transform,
+    clip: Option<LogicalRect>,
+) {
     let mut paint = Paint::default();
     paint.set_color(parse_hex_color(&stroke.color));
     paint.anti_alias = true;
@@ -157,10 +191,15 @@ fn render_freehand(pixmap: &mut PixmapMut<'_>, stroke: &Stroke, transform: Trans
     }
 
     let sk_stroke = round_stroke(stroke.size);
-    stroke_polyline_chunked(pixmap, &stroke.points, &paint, &sk_stroke, transform);
+    stroke_polyline_chunked(pixmap, &stroke.points, &paint, &sk_stroke, transform, clip);
 }
 
-fn render_smooth(pixmap: &mut PixmapMut<'_>, stroke: &Stroke, transform: Transform) {
+fn render_smooth(
+    pixmap: &mut PixmapMut<'_>,
+    stroke: &Stroke,
+    transform: Transform,
+    clip: Option<LogicalRect>,
+) {
     let mut paint = Paint::default();
     paint.set_color(parse_hex_color(&stroke.color));
     paint.anti_alias = true;
@@ -176,7 +215,12 @@ fn render_smooth(pixmap: &mut PixmapMut<'_>, stroke: &Stroke, transform: Transfo
         return;
     }
 
+    let pad = stroke_pad(stroke.size);
     for chunk in segments.chunks(STROKE_CHUNK_SEGMENTS) {
+        let hull = chunk.iter().flat_map(|s| [s.b0, s.b1, s.b2, s.b3]);
+        if !touches_clip(hull, pad, clip) {
+            continue;
+        }
         let mut pb = PathBuilder::new();
         pb.move_to(chunk[0].b0.x as f32, chunk[0].b0.y as f32);
         for seg in chunk {
@@ -209,7 +253,12 @@ fn render_smooth(pixmap: &mut PixmapMut<'_>, stroke: &Stroke, transform: Transfo
     }
 }
 
-fn render_eraser(pixmap: &mut PixmapMut<'_>, stroke: &Stroke, transform: Transform) {
+fn render_eraser(
+    pixmap: &mut PixmapMut<'_>,
+    stroke: &Stroke,
+    transform: Transform,
+    clip: Option<LogicalRect>,
+) {
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(0, 0, 0, 255));
     paint.anti_alias = true;
@@ -227,7 +276,7 @@ fn render_eraser(pixmap: &mut PixmapMut<'_>, stroke: &Stroke, transform: Transfo
     }
 
     let sk_stroke = round_stroke(stroke.size);
-    stroke_polyline_chunked(pixmap, &stroke.points, &paint, &sk_stroke, transform);
+    stroke_polyline_chunked(pixmap, &stroke.points, &paint, &sk_stroke, transform, clip);
 }
 
 fn render_line(pixmap: &mut PixmapMut<'_>, stroke: &Stroke, transform: Transform) {
@@ -313,7 +362,9 @@ mod tests {
 
     fn render(strokes: &[Stroke]) -> Pixmap {
         let mut pixmap = Pixmap::new(100, 100).unwrap();
-        render_strokes(&mut pixmap.as_mut(), strokes, Transform::identity());
+        for stroke in strokes {
+            render_stroke(&mut pixmap.as_mut(), stroke, Transform::identity(), None);
+        }
         pixmap
     }
 

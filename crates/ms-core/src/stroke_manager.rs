@@ -1,13 +1,15 @@
 //! Stroke history with bounded undo/redo depth (including undoable `ClearAll`).
 
+use std::rc::Rc;
+
 use crate::models::Stroke;
 
 pub const UNDO_MAX_DEPTH: usize = 50;
 
 #[derive(Debug, Clone)]
 enum Operation {
-    AddStroke(Stroke),
-    ClearAll(Vec<Stroke>),
+    AddStroke(Rc<Stroke>),
+    ClearAll(Vec<Rc<Stroke>>),
 }
 
 /// Owns visible strokes and a bounded undo/redo stack.
@@ -16,7 +18,7 @@ enum Operation {
 /// than the undo window remain visible on screen, they simply cannot be undone.
 #[derive(Debug, Clone)]
 pub struct StrokeManager {
-    strokes: Vec<Stroke>,
+    strokes: Vec<Rc<Stroke>>,
     undo_stack: Vec<Operation>,
     redo_stack: Vec<Operation>,
     max_depth: usize,
@@ -46,7 +48,8 @@ impl StrokeManager {
             self.next_stroke_id += 1;
         }
         let id = stroke.id;
-        self.strokes.push(stroke.clone());
+        let stroke = Rc::new(stroke);
+        self.strokes.push(Rc::clone(&stroke));
         self.record(Operation::AddStroke(stroke));
         id
     }
@@ -84,7 +87,7 @@ impl StrokeManager {
         };
         match &op {
             Operation::AddStroke(stroke) => {
-                self.strokes.push(stroke.clone());
+                self.strokes.push(Rc::clone(stroke));
             }
             Operation::ClearAll(_) => {
                 self.strokes.clear();
@@ -94,12 +97,8 @@ impl StrokeManager {
         true
     }
 
-    pub fn strokes(&self) -> &[Stroke] {
+    pub fn strokes(&self) -> &[Rc<Stroke>] {
         &self.strokes
-    }
-
-    pub fn get_strokes(&self) -> Vec<Stroke> {
-        self.strokes.clone()
     }
 
     pub fn stroke_count(&self) -> usize {
@@ -145,14 +144,14 @@ mod tests {
     fn undo_redo_cycle() {
         let mut sm = StrokeManager::default();
         sm.add_stroke(make_stroke(1.0));
-        let expected = sm.get_strokes();
+        let expected = sm.strokes().to_vec();
 
         assert!(sm.undo());
         assert_eq!(sm.stroke_count(), 0);
         assert!(sm.can_redo());
 
         assert!(sm.redo());
-        assert_eq!(sm.get_strokes(), expected);
+        assert_eq!(sm.strokes().to_vec(), expected);
         assert!(!sm.can_redo());
     }
 
@@ -178,21 +177,21 @@ mod tests {
         let mut sm = StrokeManager::default();
         sm.add_stroke(make_stroke(1.0));
         sm.add_stroke(make_stroke(2.0));
-        let both = sm.get_strokes();
+        let both = sm.strokes().to_vec();
         let first_only = vec![both[0].clone()];
 
         assert!(sm.clear_all());
         assert_eq!(sm.stroke_count(), 0);
 
         assert!(sm.undo());
-        assert_eq!(sm.get_strokes(), both);
+        assert_eq!(sm.strokes().to_vec(), both);
 
         assert!(sm.redo());
         assert_eq!(sm.stroke_count(), 0);
 
         sm.undo();
         sm.undo();
-        assert_eq!(sm.get_strokes(), first_only);
+        assert_eq!(sm.strokes().to_vec(), first_only);
     }
 
     #[test]
@@ -208,7 +207,7 @@ mod tests {
         for i in 0..5 {
             sm.add_stroke(make_stroke(i as f64));
         }
-        let all = sm.get_strokes();
+        let all = sm.strokes().to_vec();
         assert_eq!(all.len(), 5);
 
         let mut undone = 0;
@@ -216,7 +215,7 @@ mod tests {
             undone += 1;
         }
         assert_eq!(undone, 3);
-        assert_eq!(sm.get_strokes(), all[..2].to_vec());
+        assert_eq!(sm.strokes().to_vec(), all[..2].to_vec());
     }
 
     #[test]
@@ -231,23 +230,14 @@ mod tests {
     }
 
     #[test]
-    fn get_strokes_returns_copy() {
-        let mut sm = StrokeManager::default();
-        sm.add_stroke(make_stroke(1.0));
-        let mut snapshot = sm.get_strokes();
-        snapshot.clear();
-        assert_eq!(sm.stroke_count(), 1);
-    }
-
-    #[test]
     fn clear_all_on_empty_canvas_keeps_redo_available() {
         let mut sm = StrokeManager::default();
         sm.add_stroke(make_stroke(1.0));
-        let expected = sm.get_strokes();
+        let expected = sm.strokes().to_vec();
         sm.undo();
 
         assert!(!sm.clear_all());
         assert!(sm.redo());
-        assert_eq!(sm.get_strokes(), expected);
+        assert_eq!(sm.strokes().to_vec(), expected);
     }
 }

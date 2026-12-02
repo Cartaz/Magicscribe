@@ -2,23 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main, rust-rewrite]
+    branches: [main]
   pull_request:
 
 jobs:
   rust:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout MagicScribe
-        uses: actions/checkout@v4
-        with:
-          path: Magicscribe
-
-      - name: Checkout rust-suite-common
-        uses: actions/checkout@v4
-        with:
-          repository: Cartaz/rust-suite-common
-          path: rust-suite-common
+      - uses: actions/checkout@v4
 
       - name: Install native Wayland/xkbcommon headers
         run: sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev
@@ -29,17 +20,13 @@ jobs:
           components: rustfmt, clippy
 
       - name: Format check
-        working-directory: Magicscribe
         run: cargo fmt --check
 
       - name: Clippy
-        working-directory: Magicscribe
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
-        working-directory: Magicscribe
         run: cargo test --workspace --locked
 
-      - name: Shellcheck install.sh
-        working-directory: Magicscribe
-        run: bash -n install.sh
+      - name: Shellcheck
+        run: shellcheck install.sh scripts/*.sh

@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::models::{TOOL_SPECS, ToolType, parse_tool_type, tool_spec};
+use crate::models::{TOOL_SPECS, ToolType, parse_tool_type};
 
 /// Canonical persistent settings state matching `$XDG_CONFIG_HOME/magicscribe/settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,34 +18,11 @@ impl Default for SettingsData {
         Self {
             show_control_on_start: true,
             last_tool: ToolType::Pen,
-            sizes: [
-                TOOL_SPECS[0].default_size,
-                TOOL_SPECS[1].default_size,
-                TOOL_SPECS[2].default_size,
-                TOOL_SPECS[3].default_size,
-                TOOL_SPECS[4].default_size,
-                TOOL_SPECS[5].default_size,
-            ],
-            colors: [
-                TOOL_SPECS[0].default_color.map(str::to_owned),
-                TOOL_SPECS[1].default_color.map(str::to_owned),
-                TOOL_SPECS[2].default_color.map(str::to_owned),
-                TOOL_SPECS[3].default_color.map(str::to_owned),
-                TOOL_SPECS[4].default_color.map(str::to_owned),
-                TOOL_SPECS[5].default_color.map(str::to_owned),
-            ],
+            sizes: std::array::from_fn(|i| TOOL_SPECS[i].default_size),
+            colors: std::array::from_fn(|i| {
+                TOOL_SPECS[i].color.map(|(_, default)| default.to_owned())
+            }),
         }
-    }
-}
-
-fn tool_index(tool: ToolType) -> usize {
-    match tool {
-        ToolType::Pen => 0,
-        ToolType::Eraser => 1,
-        ToolType::Line => 2,
-        ToolType::Rect => 3,
-        ToolType::Circle => 4,
-        ToolType::Smooth => 5,
     }
 }
 
@@ -105,11 +82,11 @@ fn parse_size_f64(v: f64) -> Option<u32> {
 
 impl SettingsData {
     pub fn tool_size(&self, tool: ToolType) -> u32 {
-        self.sizes[tool_index(tool)]
+        self.sizes[tool.index()]
     }
 
     pub fn tool_color(&self, tool: ToolType) -> Option<&str> {
-        self.colors[tool_index(tool)].as_deref()
+        self.colors[tool.index()].as_deref()
     }
 
     pub fn set_last_tool(&mut self, tool: ToolType) -> bool {
@@ -122,7 +99,7 @@ impl SettingsData {
 
     pub fn set_tool_size(&mut self, tool: ToolType, size: f64) -> Option<bool> {
         let normalized = parse_size_f64(size)?;
-        let slot = &mut self.sizes[tool_index(tool)];
+        let slot = &mut self.sizes[tool.index()];
         if *slot == normalized {
             return Some(false);
         }
@@ -131,11 +108,11 @@ impl SettingsData {
     }
 
     pub fn set_tool_color(&mut self, tool: ToolType, color: &str) -> Option<bool> {
-        if !tool_spec(tool).supports_color() {
+        if !tool.spec().supports_color() {
             return None;
         }
         let normalized = normalize_color(color)?;
-        let slot = &mut self.colors[tool_index(tool)];
+        let slot = &mut self.colors[tool.index()];
         if slot.as_deref() == Some(normalized.as_str()) {
             return Some(false);
         }
@@ -151,52 +128,45 @@ impl SettingsData {
             return (data, false);
         };
 
+        if let Some(b) = obj.get("show_control_on_start").and_then(Value::as_bool) {
+            data.show_control_on_start = b;
+        }
+        if let Some(tool) = obj
+            .get("last_tool")
+            .and_then(Value::as_str)
+            .and_then(parse_tool_type)
+        {
+            data.last_tool = tool;
+        }
+
         let mut migrated_any = false;
-        for (key, raw) in obj {
-            match key.as_str() {
-                "show_control_on_start" => {
-                    if let Some(b) = raw.as_bool() {
-                        data.show_control_on_start = b;
-                    }
-                }
-                "last_tool" => {
-                    if let Some(s) = raw.as_str()
-                        && let Some(tool) = parse_tool_type(s)
-                    {
-                        data.last_tool = tool;
-                    }
-                }
-                _ => {
-                    for spec in TOOL_SPECS {
-                        if key == spec.size_key() {
-                            if let Some(num) = raw.as_f64()
-                                && let Some(size) = parse_size_f64(num)
-                            {
-                                data.sizes[tool_index(spec.tool_type)] = size;
-                            }
-                            break;
-                        }
-                        if spec.color_key() == Some(key.as_str()) {
-                            if let Some(s) = raw.as_str() {
-                                if let Some(norm) = normalize_color(s) {
-                                    data.colors[tool_index(spec.tool_type)] = Some(norm);
-                                } else if let Some(migrated) = migrate_legacy_color(s) {
-                                    data.colors[tool_index(spec.tool_type)] = Some(migrated);
-                                    migrated_any = true;
-                                }
-                            }
-                            break;
-                        }
-                    }
-                }
+        for (i, spec) in TOOL_SPECS.iter().enumerate() {
+            if let Some(size) = obj
+                .get(spec.size_key)
+                .and_then(Value::as_f64)
+                .and_then(parse_size_f64)
+            {
+                data.sizes[i] = size;
+            }
+            let Some(raw) = spec
+                .color
+                .and_then(|(key, _)| obj.get(key))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if let Some(color) = normalize_color(raw) {
+                data.colors[i] = Some(color);
+            } else if let Some(color) = migrate_legacy_color(raw) {
+                data.colors[i] = Some(color);
+                migrated_any = true;
             }
         }
 
         (data, migrated_any)
     }
 
-    /// Serializes settings into the exact canonical JSON object layout produced
-    /// by Python MagicScribe.
+    /// Serializes settings into the `settings.json` object.
     pub fn to_json_value(&self) -> Value {
         let mut map = Map::new();
         map.insert(
@@ -205,61 +175,15 @@ impl SettingsData {
         );
         map.insert(
             "last_tool".to_owned(),
-            Value::String(self.last_tool.key().to_owned()),
+            Value::String(self.last_tool.spec().key.to_owned()),
         );
-        for spec in TOOL_SPECS {
-            map.insert(
-                spec.size_key().to_owned(),
-                Value::from(self.tool_size(spec.tool_type)),
-            );
-            if let Some(color_key) = spec.color_key()
-                && let Some(color) = self.tool_color(spec.tool_type)
-            {
-                map.insert(color_key.to_owned(), Value::String(color.to_owned()));
+        for (i, spec) in TOOL_SPECS.iter().enumerate() {
+            map.insert(spec.size_key.to_owned(), Value::from(self.sizes[i]));
+            if let (Some((key, _)), Some(color)) = (spec.color, &self.colors[i]) {
+                map.insert(key.to_owned(), Value::String(color.clone()));
             }
         }
         Value::Object(map)
-    }
-
-    /// Generic key setter matching Python's `Settings.set(key, value)` contract.
-    pub fn set_by_key(&mut self, key: &str, value: &Value) -> bool {
-        match key {
-            "show_control_on_start" => {
-                if let Some(b) = value.as_bool() {
-                    self.show_control_on_start = b;
-                    true
-                } else {
-                    false
-                }
-            }
-            "last_tool" => {
-                if let Some(s) = value.as_str()
-                    && let Some(tool) = parse_tool_type(s)
-                {
-                    self.last_tool = tool;
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => {
-                for spec in TOOL_SPECS {
-                    if key == spec.size_key() {
-                        if let Some(num) = value.as_f64() {
-                            return self.set_tool_size(spec.tool_type, num).is_some();
-                        }
-                        return false;
-                    }
-                    if spec.color_key() == Some(key) {
-                        if let Some(s) = value.as_str() {
-                            return self.set_tool_color(spec.tool_type, s).is_some();
-                        }
-                        return false;
-                    }
-                }
-                false
-            }
-        }
     }
 }
 
@@ -271,9 +195,12 @@ mod tests {
     #[test]
     fn defaults_follow_canonical_tool_specs() {
         let data = SettingsData::default();
-        for spec in TOOL_SPECS {
+        for spec in &TOOL_SPECS {
             assert_eq!(data.tool_size(spec.tool_type), spec.default_size);
-            assert_eq!(data.tool_color(spec.tool_type), spec.default_color);
+            assert_eq!(
+                data.tool_color(spec.tool_type),
+                spec.color.map(|(_, default)| default)
+            );
         }
         assert_eq!(data.last_tool, ToolType::Pen);
         assert!(data.show_control_on_start);
@@ -344,9 +271,24 @@ mod tests {
     }
 
     #[test]
-    fn last_tool_is_normalized_to_key() {
-        let mut data = SettingsData::default();
-        assert!(data.set_by_key("last_tool", &json!(" Circle ")));
+    fn json_round_trip_preserves_every_setting() {
+        let mut data = SettingsData {
+            show_control_on_start: false,
+            last_tool: ToolType::Circle,
+            ..SettingsData::default()
+        };
+        for (i, tool) in ToolType::ALL.into_iter().enumerate() {
+            data.set_tool_size(tool, 10.0 + i as f64);
+            data.set_tool_color(tool, &format!("#00000{i}"));
+        }
+        let (reloaded, migrated) = SettingsData::from_json_value(&data.to_json_value());
+        assert!(!migrated);
+        assert_eq!(reloaded, data);
+    }
+
+    #[test]
+    fn last_tool_is_parsed_leniently() {
+        let (data, _) = SettingsData::from_json_value(&json!({ "last_tool": " Circle " }));
         assert_eq!(data.last_tool, ToolType::Circle);
     }
 }

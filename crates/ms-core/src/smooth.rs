@@ -1,4 +1,4 @@
-//! Append-stable smooth stroke mathematics (1:1 port of `ui/drawing_engine.py`).
+//! Append-stable smooth stroke mathematics.
 //!
 //! 1. Resamples raw pointer polylines at fixed arc-length spacing (`32.0` logical px),
 //!    discarding trailing partial segments so appending new points never alters earlier controls.
@@ -249,8 +249,12 @@ mod tests {
             ],
             2.0,
         );
-        let elems = path_elements(&points);
-        assert!(elems.len() > 4);
+        // The raw polyline passes through (120, 0); the smoothed body must cut that corner.
+        let nearest = path_elements(&points)
+            .iter()
+            .map(|p| (p.x - 120.0).hypot(p.y))
+            .fold(f64::INFINITY, f64::min);
+        assert!(nearest > 8.0, "corner not rounded, nearest={nearest}");
     }
 
     #[test]

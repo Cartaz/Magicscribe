@@ -1,4 +1,4 @@
-//! Rotating file + console logging matching `$XDG_STATE_HOME/magicscribe/magicscribe.log`.
+//! Rotating file and console logging, including panics.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use ms_core::LogDefaults;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::format::Writer;
+use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -112,9 +114,27 @@ impl<'a> MakeWriter<'a> for RotatingFileWriter {
     }
 }
 
+struct LocalTime;
+
+impl FormatTime for LocalTime {
+    fn format_time(&self, w: &mut Writer<'_>) -> std::fmt::Result {
+        write!(w, "{}", jiff::Zoned::now().strftime("%F %T%.3f%:z"))
+    }
+}
+
+/// Logs panics before the default hook runs: a release build aborts without any other trace.
+fn log_panics() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("{info}");
+        default_hook(info);
+    }));
+}
+
 /// Initializes tracing to rotating `$XDG_STATE_HOME/magicscribe/magicscribe.log` (DEBUG+)
 /// and stderr (WARN+).
 pub fn init_logging(paths: &AppPaths) {
+    log_panics();
     let stderr_layer = tracing_subscriber::fmt::layer()
         .with_writer(io::stderr)
         .with_ansi(false)
@@ -139,6 +159,7 @@ pub fn init_logging(paths: &AppPaths) {
         };
         let file_layer = tracing_subscriber::fmt::layer()
             .with_writer(file_writer)
+            .with_timer(LocalTime)
             .with_ansi(false)
             .with_target(true);
         let file_filter = EnvFilter::new(
@@ -152,5 +173,41 @@ pub fn init_logging(paths: &AppPaths) {
             .try_init();
     } else {
         let _ = registry.try_init();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_log_rotates_and_keeps_only_the_configured_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state/app.log");
+        let inner = RotatingInner::open(path.clone(), 10, 2).unwrap();
+        let writer = RotatingFileWriter {
+            inner: Arc::new(Mutex::new(inner)),
+        };
+        for line in ["line-1\n", "line-2\n", "line-3\n", "line-4\n"] {
+            writer.make_writer().write_all(line.as_bytes()).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "line-4\n");
+        assert_eq!(
+            fs::read_to_string(backup_path(&path, 1)).unwrap(),
+            "line-3\n"
+        );
+        assert_eq!(
+            fs::read_to_string(backup_path(&path, 2)).unwrap(),
+            "line-2\n"
+        );
+        assert!(!backup_path(&path, 3).exists());
+    }
+
+    #[test]
+    fn timestamps_carry_the_local_offset() {
+        let mut text = String::new();
+        LocalTime.format_time(&mut Writer::new(&mut text)).unwrap();
+        let parsed = jiff::Timestamp::strptime("%F %T%.f%:z", &text).unwrap();
+        assert!(jiff::Timestamp::now().duration_since(parsed).as_secs() < 60);
     }
 }
