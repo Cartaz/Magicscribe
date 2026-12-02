@@ -29,6 +29,10 @@ use wayland_protocols::wp::{
     viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
 
+use wayland_protocols_plasma::output_order::v1::client::kde_output_order_v1::{
+    self, KdeOutputOrderV1,
+};
+
 use crate::app::WaylandApp;
 use crate::surfaces::{ChromeSurface, ShellSurface, SurfaceRole};
 
@@ -189,7 +193,7 @@ impl LayerShellHandler for WaylandApp {
             Some(SurfaceRole::Control | SurfaceRole::Floating) => self.chrome_closed(),
             Some(SurfaceRole::Tooltip) => self.tooltip = None,
             Some(SurfaceRole::Overlay(id)) => {
-                self.cancel_stroke();
+                self.interrupt_stroke();
                 self.overlays.retain(|overlay| overlay.output_id != id);
             }
             None => {}
@@ -334,9 +338,7 @@ impl KeyboardHandler for WaylandApp {
         _serial: u32,
         event: KeyEvent,
     ) {
-        if let Some(name) = event.keysym.name() {
-            self.handle_key(name.trim_start_matches("XK_"));
-        }
+        self.handle_key(&event);
     }
 
     fn repeat_key(
@@ -412,6 +414,27 @@ impl Dispatch<WpFractionalScaleV1, SurfaceRole> for WaylandApp {
             return;
         };
         state.rescale(*role, (f64::from(scale) / 120.0).max(1.0 / 120.0), true);
+    }
+}
+
+impl Dispatch<KdeOutputOrderV1, ()> for WaylandApp {
+    fn event(
+        state: &mut Self,
+        _: &KdeOutputOrderV1,
+        event: kde_output_order_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            kde_output_order_v1::Event::Output { output_name } => {
+                state.pending_output_order.push(output_name);
+            }
+            kde_output_order_v1::Event::Done => {
+                state.output_order = std::mem::take(&mut state.pending_output_order);
+            }
+            _ => {}
+        }
     }
 }
 

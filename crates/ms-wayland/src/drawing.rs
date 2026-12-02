@@ -164,7 +164,9 @@ impl WaylandApp {
         ) else {
             return;
         };
-        copy_rgba_to_argb8888(image.pixmap.data(), pixels);
+        // The pool rounds slots up: the buffer may be longer than the image.
+        let image_bytes = image.pixmap.data();
+        copy_rgba_to_argb8888(image_bytes, &mut pixels[..image_bytes.len()]);
         let surface = &self.cursor_surface;
         surface.set_buffer_scale(image.buffer_scale as i32);
         let _ = buffer.attach_to(surface);

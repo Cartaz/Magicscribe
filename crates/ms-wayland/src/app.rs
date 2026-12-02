@@ -25,6 +25,7 @@ use wayland_client::{
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_surface},
 };
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
+use wayland_protocols_plasma::output_order::v1::client::kde_output_order_v1::KdeOutputOrderV1;
 
 use crate::input::{CursorKey, ShellDrag};
 use crate::surfaces::{
@@ -72,6 +73,10 @@ pub struct WaylandApp {
     pub(crate) tooltip: Option<Tooltip>,
     /// Monitor hosting the toolbar.
     home_output: Option<wl_output::WlOutput>,
+    /// Monitor names from the primary one on, and the list being received.
+    pub(crate) output_order: Vec<String>,
+    pub(crate) pending_output_order: Vec<String>,
+    _output_order_object: Option<KdeOutputOrderV1>,
 
     /// Stroke being drawn, in global coordinates so it can cross monitors.
     pub(crate) live: Option<LiveStroke>,
@@ -107,6 +112,7 @@ impl WaylandApp {
         settings_store: SettingsStore,
     ) -> Result<Self, String> {
         let factory = SurfaceFactory::bind(globals, &qh)?;
+        let output_order_object = globals.bind(&qh, 1..=1, ()).ok();
         Ok(Self {
             exit: false,
             registry_state: RegistryState::new(globals),
@@ -127,6 +133,9 @@ impl WaylandApp {
             floating: None,
             tooltip: None,
             home_output: None,
+            output_order: Vec::new(),
+            pending_output_order: Vec::new(),
+            _output_order_object: output_order_object,
             live: None,
             pointer: None,
             cursor_shape_device: None,
@@ -282,6 +291,23 @@ impl WaylandApp {
         }
     }
 
+    /// The release event of the stroke being drawn will never come: keep what is there.
+    pub(crate) fn interrupt_stroke(&mut self) {
+        if let Some(tip) = self.live.as_ref().and_then(LiveStroke::tip) {
+            self.finish_stroke(tip);
+        }
+    }
+
+    pub(crate) fn finish_stroke(&mut self, tip: Point) {
+        if let Some(live) = self.live.take() {
+            let (stroke, dirty) = live.finish(tip);
+            self.controller.finalize_stroke(stroke);
+            self.refresh_live(dirty);
+            self.refresh_overlays();
+            self.refresh_control();
+        }
+    }
+
     pub(crate) fn minimize_to_floating(&mut self) {
         self.shell_geom.minimize_to_floating();
         self.drop_chrome();
@@ -320,13 +346,14 @@ impl WaylandApp {
             &self.qh,
             info.id,
             output,
+            info.name,
             geometry,
             self.controller.is_drawing_active(),
         ));
     }
 
     pub(crate) fn remove_output(&mut self, output: &wl_output::WlOutput) {
-        self.cancel_stroke();
+        self.interrupt_stroke();
         self.overlays.retain(|overlay| &overlay.output != output);
         if self.home_output.as_ref() == Some(output) {
             self.home_output = None;
@@ -335,10 +362,18 @@ impl WaylandApp {
         self.ensure_chrome();
     }
 
+    /// Monitor hosting the toolbar; initially the primary one.
     fn home(&self) -> Option<&OverlayView> {
         self.overlays
             .iter()
             .find(|overlay| Some(&overlay.output) == self.home_output.as_ref())
+            .or_else(|| {
+                self.output_order.iter().find_map(|name| {
+                    self.overlays
+                        .iter()
+                        .find(|overlay| overlay.output_name.as_ref() == Some(name))
+                })
+            })
             .or(self.overlays.first())
     }
 
@@ -351,6 +386,9 @@ impl WaylandApp {
     /// Creates whichever of toolbar and floating palette should be visible, or moves it back
     /// on screen after its monitor changed.
     pub(crate) fn ensure_chrome(&mut self) {
+        if !self.shell_geom.control_visible && !self.shell_geom.floating_visible {
+            return;
+        }
         let Some(home) = self.home() else {
             return;
         };

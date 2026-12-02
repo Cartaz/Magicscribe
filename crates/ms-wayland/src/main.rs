@@ -160,7 +160,7 @@ fn main() -> ExitCode {
     });
 
     let tray_tx = ext_tx;
-    let mut tray = spawn_tray(move |action| {
+    let tray = spawn_tray(move |action| {
         let _ = tray_tx.send(ExternalEvent::Tray(action));
     });
 

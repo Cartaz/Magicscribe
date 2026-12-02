@@ -355,6 +355,7 @@ impl ShellGeometry {
     pub fn set_screen_size(&mut self, width: f64, height: f64) {
         self.screen_width = width;
         self.screen_height = height;
+        self.scroll_offset = ControlPanelLayout::compute(height, self.scroll_offset).scroll_offset;
         self.clamp_control();
         self.clamp_floating();
     }
@@ -489,5 +490,19 @@ mod tests {
             short.hit_test(52.0, short.surface_rect.y + 1.0),
             Some(ControlHitTarget::SurfaceBackground)
         );
+    }
+
+    #[test]
+    fn taller_screen_resets_the_scroll_and_keeps_the_logo_aligned() {
+        let mut geom = ShellGeometry::new(1920.0, 600.0);
+        geom.show_control_panel();
+        geom.scroll_offset = 150.0;
+        geom.set_screen_size(1920.0, 1080.0);
+        assert_eq!(geom.scroll_offset, 0.0);
+
+        let before = (geom.control_x, geom.control_y);
+        geom.minimize_to_floating();
+        geom.restore_control_panel();
+        assert_eq!((geom.control_x, geom.control_y), before);
     }
 }

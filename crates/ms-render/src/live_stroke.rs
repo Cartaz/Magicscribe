@@ -29,6 +29,10 @@ impl LiveStroke {
         self.bounds
     }
 
+    pub fn tip(&self) -> Option<Point> {
+        self.stroke.points.last().copied()
+    }
+
     /// Moves the stroke tip to `point` and returns the area that has to be repainted.
     pub fn extend(&mut self, point: Point) -> LogicalRect {
         let pad = stroke_pad(self.stroke.size);

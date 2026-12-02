@@ -196,6 +196,7 @@ pub struct Ink<'a> {
 pub struct OverlayView {
     pub output_id: u32,
     pub output: WlOutput,
+    pub output_name: Option<String>,
     pub shell: ShellSurface,
     pub canvas: CanvasLayer,
     /// Full-size buffers, held only while there is ink on this monitor.
@@ -213,6 +214,7 @@ impl OverlayView {
         qh: &QueueHandle<WaylandApp>,
         output_id: u32,
         output: WlOutput,
+        output_name: Option<String>,
         geometry: OutputGeometry,
         accepts_input: bool,
     ) -> Self {
@@ -234,6 +236,7 @@ impl OverlayView {
         Self {
             output_id,
             output,
+            output_name,
             shell,
             canvas: CanvasLayer::new(
                 geometry.origin,

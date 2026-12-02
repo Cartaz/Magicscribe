@@ -28,7 +28,7 @@ fi
 
 # 1. Compilazione release
 echo "[1/3] Compilazione binario --release..."
-(cd "${SCRIPT_DIR}" && cargo build --release --locked -p ms-wayland)
+(cd "${SCRIPT_DIR}" && cargo build --release --locked -p ms-wayland --target-dir target)
 BIN_SRC="${SCRIPT_DIR}/target/release/${APP_NAME}"
 if [[ ! -x "${BIN_SRC}" ]]; then
     echo "ERRORE: binario release non trovato in ${BIN_SRC}" >&2
@@ -51,6 +51,17 @@ rm -f "${ICON_THEME_DIR}"/*x*/apps/magicscribe.png
 gtk-update-icon-cache "${ICON_THEME_DIR}" 2>/dev/null || true
 
 # 3. File .desktop
+# Escape richiesto dalla chiave Exec (e, per la barra rovesciata, dal formato del file).
+desktop_exec_quote() {
+    local value="$1"
+    if [[ "${value}" == *[[:cntrl:]=]* ]]; then
+        echo "ERRORE: percorso non rappresentabile nel file .desktop: ${value}" >&2
+        return 1
+    fi
+    printf '"%s"' "$(printf '%s' "${value}" \
+        | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')"
+}
+EXEC_PATH="$(desktop_exec_quote "${BIN_DEST}")"
 mkdir -p "$(dirname "${DESKTOP_FILE}")"
 cat > "${DESKTOP_FILE}" << EOF
 [Desktop Entry]
@@ -61,7 +72,7 @@ Name[it]=MagicScribe
 Comment=On-screen annotation tool
 Comment[it]=Strumento di annotazione sullo schermo
 Icon=magicscribe
-Exec="${BIN_DEST}"
+Exec=${EXEC_PATH}
 Terminal=false
 Categories=Graphics;Utility;
 Keywords=annotation;drawing;screenshot;presentation;

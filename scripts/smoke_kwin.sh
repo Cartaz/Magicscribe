@@ -6,6 +6,7 @@ set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cargo build --release --locked --manifest-path "${ROOT}/Cargo.toml" \
+    --target-dir "${ROOT}/target" \
     -p ms-wayland --bin magicscribe --example fake_input
 APP="${ROOT}/target/release/magicscribe"
 DRIVER="${ROOT}/target/release/examples/fake_input"

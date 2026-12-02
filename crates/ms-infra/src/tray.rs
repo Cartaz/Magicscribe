@@ -1,6 +1,7 @@
 //! StatusNotifierItem system tray for MagicScribe (`ksni` via `suite-dbus`).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::thread;
 
 use ms_core::{AppMeta, HotkeyDefaults};
 use suite_dbus::tray::ksni::blocking::TrayMethods;
@@ -96,46 +97,44 @@ impl ksni::Tray for MagicScribeTray {
 }
 
 pub struct TrayHandle {
-    handle: Option<ksni::blocking::Handle<MagicScribeTray>>,
+    handle: Arc<OnceLock<ksni::blocking::Handle<MagicScribeTray>>>,
 }
 
 impl TrayHandle {
-    pub fn shutdown(&mut self) {
-        if let Some(handle) = self.handle.take() {
+    pub fn shutdown(&self) {
+        if let Some(handle) = self.handle.get() {
             handle.shutdown();
         }
     }
 }
 
-impl Drop for TrayHandle {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
+/// Registers the tray icon in the background: an unresponsive D-Bus service must not block the
+/// application. The icon appears whenever a tray host does.
 pub fn spawn_tray<F>(on_action: F) -> TrayHandle
 where
     F: Fn(TrayAction) + Send + Sync + 'static,
 {
-    let mut icons = Vec::new();
-    for size in [24u32, 32, 64] {
-        if let Some(icon) = rasterize_svg_argb32(APP_ICON_SVG, size) {
-            icons.push(icon);
-        }
+    let handle = Arc::new(OnceLock::new());
+    let slot = Arc::clone(&handle);
+    let spawned = thread::Builder::new()
+        .name("magicscribe-tray".into())
+        .spawn(move || {
+            let tray = MagicScribeTray {
+                icons: [24u32, 32, 64]
+                    .into_iter()
+                    .filter_map(|size| rasterize_svg_argb32(APP_ICON_SVG, size))
+                    .collect(),
+                callback: Arc::new(on_action),
+            };
+            match tray.assume_sni_available(true).spawn() {
+                Ok(handle) => {
+                    let _ = slot.set(handle);
+                }
+                Err(err) => warn!("System tray non disponibile: {err}"),
+            }
+        });
+    if let Err(err) = spawned {
+        warn!("System tray non disponibile: {err}");
     }
-
-    let tray = MagicScribeTray {
-        icons,
-        callback: Arc::new(on_action),
-    };
-
-    match tray.spawn() {
-        Ok(handle) => TrayHandle {
-            handle: Some(handle),
-        },
-        Err(err) => {
-            warn!("System tray non disponibile: {err}");
-            TrayHandle { handle: None }
-        }
-    }
+    TrayHandle { handle }
 }

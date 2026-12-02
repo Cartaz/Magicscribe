@@ -2,6 +2,7 @@
 
 use ms_core::{ControlHitTarget, ControlPanelLayout, HotkeyDefaults, Point, ToolType};
 use ms_render::LiveStroke;
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym};
 use smithay_client_toolkit::seat::pointer::{BTN_LEFT, PointerEvent, PointerEventKind};
 use wayland_client::protocol::wl_surface;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape as CursorShape;
@@ -111,7 +112,7 @@ impl WaylandApp {
         self.pointer_surface = None;
         self.last_pointer_enter_serial = None;
         self.last_cursor_key = None;
-        self.cancel_stroke();
+        self.interrupt_stroke();
         self.reset_control_interaction();
     }
 
@@ -125,8 +126,13 @@ impl WaylandApp {
             PointerEventKind::Leave { .. }
                 if self.pointer_surface.as_ref() == Some(&event.surface) =>
             {
+                // While a button is held the pointer stays with its surface, unless the
+                // compositor takes it away (lock screen, effects) along with the release.
                 self.pointer_surface = None;
                 self.last_cursor_key = None;
+                self.interrupt_stroke();
+                self.slider_preview = None;
+                self.drag = None;
             }
             _ => {}
         }
@@ -207,10 +213,9 @@ impl WaylandApp {
                 }
             }
             PointerEventKind::Leave { .. } => {
-                if self.slider_preview.is_none() && self.drag.is_none() {
-                    self.control_pressed = None;
-                    self.set_hovered(None);
-                }
+                self.control_pressed = None;
+                self.set_hovered(None);
+                self.refresh_control();
             }
             PointerEventKind::Press {
                 button: BTN_LEFT, ..
@@ -334,13 +339,7 @@ impl WaylandApp {
             PointerEventKind::Release {
                 button: BTN_LEFT, ..
             } => {
-                if let Some(live) = self.live.take() {
-                    let (stroke, dirty) = live.finish(point);
-                    self.controller.finalize_stroke(stroke);
-                    self.refresh_live(dirty);
-                    self.refresh_overlays();
-                    self.refresh_control();
-                }
+                self.finish_stroke(point);
             }
             _ => {}
         }
@@ -348,8 +347,10 @@ impl WaylandApp {
 
     // --- Keyboard (while the toolbar has the focus) ---
 
-    /// `key` is the X11 name of the pressed key, without prefix.
-    pub(crate) fn handle_key(&mut self, key: &str) {
+    pub(crate) fn handle_key(&mut self, event: &KeyEvent) {
+        let Some(key) = key_name(event.keysym, event.raw_code) else {
+            return;
+        };
         let modifiers = [
             self.modifiers.ctrl,
             self.modifiers.shift,
@@ -376,6 +377,19 @@ impl WaylandApp {
     }
 }
 
+/// X11 name of a pressed key, without prefix. On layouts without Latin letters, letters are
+/// recognized by their position on a QWERTY keyboard.
+fn key_name(keysym: Keysym, raw_code: u32) -> Option<&'static str> {
+    const EVDEV_Q: u32 = 16;
+    const EVDEV_M: u32 = 50;
+    let is_latin = keysym.key_char().is_none_or(|c| c.is_ascii());
+    match raw_code {
+        EVDEV_Q if !is_latin => Some("Q"),
+        EVDEV_M if !is_latin => Some("M"),
+        _ => keysym.name().map(|name| name.trim_start_matches("XK_")),
+    }
+}
+
 /// Whether `key` with the `[ctrl, shift, alt]` modifiers is the shortcut written as `hotkey`.
 fn hotkey_matches(hotkey: &str, key: &str, modifiers: [bool; 3]) -> bool {
     let mut parts: Vec<&str> = hotkey.split('+').collect();
@@ -387,6 +401,16 @@ fn hotkey_matches(hotkey: &str, key: &str, modifiers: [bool; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letters_are_found_on_every_layout() {
+        assert_eq!(key_name(Keysym::q, 16), Some("q"));
+        // AZERTY: the Latin letter wins over the position.
+        assert_eq!(key_name(Keysym::a, 16), Some("a"));
+        assert_eq!(key_name(Keysym::Cyrillic_shorti, 16), Some("Q"));
+        assert_eq!(key_name(Keysym::Cyrillic_softsign, 50), Some("M"));
+        assert_eq!(key_name(Keysym::F9, 67), Some("F9"));
+    }
 
     #[test]
     fn hotkeys_need_the_exact_modifiers() {
