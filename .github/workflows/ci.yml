@@ -2,105 +2,44 @@ name: CI
 
 on:
   push:
-    branches: [main, "refactor/**"]
+    branches: [main, rust-rewrite]
   pull_request:
-    branches: [main]
-
-permissions:
-  contents: read
 
 jobs:
-  test:
+  rust:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.12", "3.13", "3.14"]
-    env:
-      QT_QPA_PLATFORM: offscreen
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+      - name: Checkout MagicScribe
+        uses: actions/checkout@v4
         with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            requirements-dev.txt
+          path: Magicscribe
 
-      - name: Install Qt runtime libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libegl1 \
-            libgl1 \
-            libwayland-client0 \
-            libxkbcommon0
+      - name: Checkout rust-suite-common
+        uses: actions/checkout@v4
+        with:
+          repository: Cartaz/rust-suite-common
+          path: rust-suite-common
 
-      - name: Install pinned development environment
-        run: |
-          python -m pip install "pip==26.2.1"
-          python -m pip install -r requirements-dev.txt
-          python -m pip check
+      - name: Install native Wayland/xkbcommon headers
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev
 
-      - name: Verify PySide6, Qt, Wayland and D-Bus runtime
-        run: |
-          python - <<'PY'
-          import ctypes.util
-          import sys
-          from pathlib import Path
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
-          from PySide6.QtCore import QLibraryInfo, qVersion
-          from PySide6.QtQml import QQmlApplicationEngine
-          from PySide6.QtWidgets import QApplication
-          import jeepney
+      - name: Format check
+        working-directory: Magicscribe
+        run: cargo fmt --check
 
-          version = tuple(int(part) for part in qVersion().split(".")[:3])
-          assert version >= (6, 11, 0), qVersion()
-          assert QQmlApplicationEngine is not None
-          assert QApplication is not None
-          assert jeepney is not None
+      - name: Clippy
+        working-directory: Magicscribe
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-          plugins_root = Path(QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath))
-          wayland_plugins = sorted((plugins_root / "platforms").glob("libqwayland*.so"))
-          assert wayland_plugins, plugins_root / "platforms"
-          assert ctypes.util.find_library("wayland-client") is not None
-          assert ctypes.util.find_library("xkbcommon") is not None
+      - name: Tests
+        working-directory: Magicscribe
+        run: cargo test --workspace --locked
 
-          print(
-              f"Python {sys.version.split()[0]} / Qt {qVersion()} / "
-              f"Wayland QPA {len(wayland_plugins)} plugin(s) / Jeepney OK"
-          )
-          PY
-
-      - name: Validate shell syntax
-        run: bash -n install.sh scripts/local_desktop_gate.sh
-
-      - name: Lint Python
-        run: >-
-          python -m ruff check
-          --target-version py312
-          --line-length 100
-          --select E4,E7,E9,F
-          config core ui scripts tests main.py conftest.py
-
-      - name: Compile Python sources
-        run: python -m compileall -q config core ui scripts main.py
-
-      - name: Lint portable QML
-        # Absolute paths: qmllint 6.12 misreads qmldir singletons for relative paths.
-        run: |
-          mapfile -d '' qml_files < <(
-            find "$PWD/ui/qml/MagicScribe" -maxdepth 1 -type f -name '*.qml' \
-              ! -name 'Wayland*.qml' -print0
-          )
-          pyside6-qmllint --max-warnings 0 -I "$PWD/ui/qml" "${qml_files[@]}"
-
-      - name: Run tests
-        run: python -m pytest -q
-
-      - name: Observe renderer performance
-        run: python scripts/benchmark_renderer.py --quick
+      - name: Shellcheck install.sh
+        working-directory: Magicscribe
+        run: bash -n install.sh

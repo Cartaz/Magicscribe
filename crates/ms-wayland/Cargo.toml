@@ -1,0 +1,21 @@
+[package]
+name = "ms-wayland"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "magicscribe"
+path = "src/main.rs"
+
+[dependencies]
+calloop.workspace = true
+ms-core.workspace = true
+ms-infra.workspace = true
+ms-render.workspace = true
+smithay-client-toolkit.workspace = true
+tiny-skia.workspace = true
+tracing.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
