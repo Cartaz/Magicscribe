@@ -1,6 +1,10 @@
 # Rust build artifacts
 /target/
 
+# Leftovers of the Python version
+.venv/
+__pycache__/
+
 # Local editor / OS noise
 *.swp
 *~

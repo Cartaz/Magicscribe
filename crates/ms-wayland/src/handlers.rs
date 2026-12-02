@@ -194,10 +194,7 @@ impl LayerShellHandler for WaylandApp {
         match self.surface_role(layer.wl_surface()) {
             Some(SurfaceRole::Control | SurfaceRole::Floating) => self.chrome_closed(),
             Some(SurfaceRole::Tooltip) => self.tooltip = None,
-            Some(SurfaceRole::Overlay(id)) => {
-                self.interrupt_stroke();
-                self.overlays.retain(|overlay| overlay.output_id != id);
-            }
+            Some(SurfaceRole::Overlay(id)) => self.overlay_closed(id),
             None => {}
         }
     }

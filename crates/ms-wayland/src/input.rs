@@ -236,7 +236,14 @@ impl WaylandApp {
         if moved != origin {
             drag.previous_origin = Some(origin);
             chrome.shell.set_position(moved.x, moved.y);
-            chrome.shell.commit_frame(&self.qh);
+            // Pending artwork goes out with the same commit.
+            self.draw_control();
+            self.draw_floating();
+            if let Some(chrome) = self.control.as_mut().or(self.floating.as_mut())
+                && (last || chrome.shell.can_draw())
+            {
+                chrome.shell.commit_frame(&self.qh);
+            }
         }
     }
 
@@ -385,6 +392,10 @@ impl WaylandApp {
                 button: BTN_LEFT, ..
             } if self.controller.is_drawing_active() => {
                 self.cancel_stroke();
+                if !self.controller.is_visible() {
+                    // Never draw or erase out of sight.
+                    self.toggle_visibility();
+                }
                 let live = LiveStroke::begin(self.controller.create_current_stroke(), point);
                 let dirty = live.bounds();
                 self.live = Some(live);
@@ -415,6 +426,7 @@ impl WaylandApp {
             self.modifiers.ctrl,
             self.modifiers.shift,
             self.modifiers.alt,
+            self.modifiers.logo,
         ];
         let pressed = |hotkey| hotkey_matches(hotkey, key, modifiers);
         if pressed(HotkeyDefaults::MINIMIZE) {
@@ -450,11 +462,11 @@ fn key_name(keysym: Keysym, raw_code: u32) -> Option<&'static str> {
     }
 }
 
-/// Whether `key` with the `[ctrl, shift, alt]` modifiers is the shortcut written as `hotkey`.
-fn hotkey_matches(hotkey: &str, key: &str, modifiers: [bool; 3]) -> bool {
+/// Whether `key` with the `[ctrl, shift, alt, meta]` modifiers is the shortcut written as `hotkey`.
+fn hotkey_matches(hotkey: &str, key: &str, modifiers: [bool; 4]) -> bool {
     let mut parts: Vec<&str> = hotkey.split('+').collect();
     let name = parts.pop().unwrap_or_default();
-    let expected = ["Ctrl", "Shift", "Alt"].map(|modifier| parts.contains(&modifier));
+    let expected = ["Ctrl", "Shift", "Alt", "Meta"].map(|modifier| parts.contains(&modifier));
     key.eq_ignore_ascii_case(name) && modifiers == expected
 }
 
@@ -491,12 +503,17 @@ mod tests {
 
     #[test]
     fn hotkeys_need_the_exact_modifiers() {
-        assert!(hotkey_matches("Ctrl+M", "m", [true, false, false]));
-        assert!(!hotkey_matches("Ctrl+M", "m", [false, false, false]));
-        assert!(!hotkey_matches("Ctrl+M", "M", [true, true, false]));
-        assert!(hotkey_matches("Ctrl+Shift+F9", "F9", [true, true, false]));
-        assert!(!hotkey_matches("F9", "F9", [false, true, false]));
-        assert!(!hotkey_matches("F9", "F8", [false, false, false]));
-        assert!(!hotkey_matches("F8", "F8", [false, false, true]));
+        assert!(hotkey_matches("Ctrl+M", "m", [true, false, false, false]));
+        assert!(!hotkey_matches("Ctrl+M", "m", [false, false, false, false]));
+        assert!(!hotkey_matches("Ctrl+M", "M", [true, true, false, false]));
+        assert!(hotkey_matches(
+            "Ctrl+Shift+F9",
+            "F9",
+            [true, true, false, false]
+        ));
+        assert!(!hotkey_matches("F9", "F9", [false, true, false, false]));
+        assert!(!hotkey_matches("F9", "F8", [false, false, false, false]));
+        assert!(!hotkey_matches("F8", "F8", [false, false, true, false]));
+        assert!(!hotkey_matches("Ctrl+Q", "q", [true, false, false, true]));
     }
 }

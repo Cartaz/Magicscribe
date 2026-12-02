@@ -78,6 +78,8 @@ ok "avvio"
 
 # Attiva il disegno dalla barra, poi 2500 punti a 500 Hz: senza il controllo dei frame l'app
 # superava 1 GB e veniva disconnessa dal compositor.
+peak_kb() { awk '/^VmHWM/ {print $2}' "/proc/${APP_PID}/status"; }
+idle_kb="$(peak_kb)"
 "${DRIVER}" << 'EOF'
 move 72 111
 sleep 400
@@ -93,8 +95,10 @@ release
 sleep 500
 EOF
 kill -0 "${APP_PID}" || fail "l'app è terminata durante un tratto lungo"
-rss_kb="$(awk '/^VmHWM/ {print $2}' "/proc/${APP_PID}/status")"
+rss_kb="$(peak_kb)"
 ((rss_kb < 150000)) || fail "picco di memoria ${rss_kb} kB"
+# Un monitor 1920x1080 con inchiostro occupa almeno un buffer da 8 MB.
+((rss_kb - idle_kb > 8000)) || fail "il tratto non è stato disegnato"
 ok "tratto lungo (picco ${rss_kb} kB)"
 
 "${APP}" > /dev/null 2>&1 || fail "il secondo avvio non esce con 0"

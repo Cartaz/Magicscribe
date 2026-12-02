@@ -166,13 +166,16 @@ impl SettingsStore {
         };
         match serde_json::from_str::<Value>(&text) {
             Ok(parsed) if parsed.is_object() => {
-                let (loaded, migrated_any) = SettingsData::from_json_value(&parsed);
-                store.data = loaded.clone();
+                let loaded = SettingsData::from_json_value(&parsed);
+                for key in loaded.invalid {
+                    warn!("Valore non valido per '{key}': uso il default");
+                }
+                store.data = loaded.data;
                 info!("Impostazioni caricate da {}", store.path.display());
-                if migrated_any {
+                if loaded.migrated {
                     store.queue_save();
                 } else {
-                    store.saved = Some(loaded);
+                    store.saved = Some(store.data.clone());
                 }
             }
             Ok(_) => {

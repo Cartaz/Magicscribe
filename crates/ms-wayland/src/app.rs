@@ -234,6 +234,7 @@ impl WaylandApp {
     }
 
     pub(crate) fn clear_screen(&mut self) {
+        self.cancel_stroke();
         if self.controller.clear_screen().history {
             self.refresh_overlays();
             self.refresh_control();
@@ -241,6 +242,11 @@ impl WaylandApp {
     }
 
     pub(crate) fn undo(&mut self) {
+        if self.live.is_some() {
+            // The most recent stroke is the one being drawn.
+            self.cancel_stroke();
+            return;
+        }
         if self.controller.undo().history {
             self.refresh_overlays();
             self.refresh_control();
@@ -248,7 +254,7 @@ impl WaylandApp {
     }
 
     pub(crate) fn redo(&mut self) {
-        if self.controller.redo().history {
+        if self.live.is_none() && self.controller.redo().history {
             self.refresh_overlays();
             self.refresh_control();
         }
@@ -354,6 +360,26 @@ impl WaylandApp {
             geometry,
             self.controller.is_drawing_active(),
         ));
+    }
+
+    /// The compositor closed an overlay: put it back unless its monitor is going away too.
+    pub(crate) fn overlay_closed(&mut self, output_id: u32) {
+        self.interrupt_stroke();
+        self.overlays
+            .retain(|overlay| overlay.output_id != output_id);
+        let timer = Timer::from_duration(CLOSE_GRACE);
+        let _ = self
+            .loop_handle
+            .insert_source(timer, |_, _, app: &mut Self| {
+                let outputs: Vec<wl_output::WlOutput> = app.output_state.outputs().collect();
+                for output in outputs {
+                    if !app.overlays.iter().any(|overlay| overlay.output == output) {
+                        app.ensure_overlay(output);
+                    }
+                }
+                app.ensure_chrome();
+                TimeoutAction::Drop
+            });
     }
 
     pub(crate) fn remove_output(&mut self, output: &wl_output::WlOutput) {

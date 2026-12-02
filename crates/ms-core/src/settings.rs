@@ -13,6 +13,16 @@ pub struct SettingsData {
     colors: [Option<String>; 6],
 }
 
+/// Result of [`SettingsData::from_json_value`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSettings {
+    pub data: SettingsData,
+    /// Some value was converted from the 1.x format.
+    pub migrated: bool,
+    /// Keys whose value was not usable.
+    pub invalid: Vec<&'static str>,
+}
+
 impl Default for SettingsData {
     fn default() -> Self {
         Self {
@@ -120,50 +130,52 @@ impl SettingsData {
         Some(true)
     }
 
-    /// Loads settings from a JSON value, falling back per-key to defaults on
-    /// invalid or unknown fields, and returns `(SettingsData, migrated_any)`.
-    pub fn from_json_value(value: &Value) -> (Self, bool) {
+    /// Reads settings from a JSON value. Missing, unknown and invalid entries keep their
+    /// default value; the invalid ones are listed.
+    pub fn from_json_value(value: &Value) -> LoadedSettings {
         let mut data = Self::default();
-        let Some(obj) = value.as_object() else {
-            return (data, false);
+        let mut migrated = false;
+        let mut invalid = Vec::new();
+        let mut read = |key: &'static str, apply: &mut dyn FnMut(&Value) -> Option<()>| {
+            if let Some(entry) = value.get(key)
+                && apply(entry).is_none()
+            {
+                invalid.push(key);
+            }
         };
 
-        if let Some(b) = obj.get("show_control_on_start").and_then(Value::as_bool) {
-            data.show_control_on_start = b;
-        }
-        if let Some(tool) = obj
-            .get("last_tool")
-            .and_then(Value::as_str)
-            .and_then(parse_tool_type)
-        {
-            data.last_tool = tool;
-        }
-
-        let mut migrated_any = false;
+        read("show_control_on_start", &mut |entry| {
+            data.show_control_on_start = entry.as_bool()?;
+            Some(())
+        });
+        read("last_tool", &mut |entry| {
+            data.last_tool = entry.as_str().and_then(parse_tool_type)?;
+            Some(())
+        });
         for (i, spec) in TOOL_SPECS.iter().enumerate() {
-            if let Some(size) = obj
-                .get(spec.size_key)
-                .and_then(Value::as_f64)
-                .and_then(parse_size_f64)
-            {
-                data.sizes[i] = size;
-            }
-            let Some(raw) = spec
-                .color
-                .and_then(|(key, _)| obj.get(key))
-                .and_then(Value::as_str)
-            else {
+            read(spec.size_key, &mut |entry| {
+                data.sizes[i] = entry.as_f64().and_then(parse_size_f64)?;
+                Some(())
+            });
+            let Some((color_key, _)) = spec.color else {
                 continue;
             };
-            if let Some(color) = normalize_color(raw) {
+            read(color_key, &mut |entry| {
+                let raw = entry.as_str()?;
+                let color = normalize_color(raw).or_else(|| {
+                    let legacy = migrate_legacy_color(raw);
+                    migrated |= legacy.is_some();
+                    legacy
+                })?;
                 data.colors[i] = Some(color);
-            } else if let Some(color) = migrate_legacy_color(raw) {
-                data.colors[i] = Some(color);
-                migrated_any = true;
-            }
+                Some(())
+            });
         }
-
-        (data, migrated_any)
+        LoadedSettings {
+            data,
+            migrated,
+            invalid,
+        }
     }
 
     /// Serializes settings into the `settings.json` object.
@@ -215,8 +227,21 @@ mod tests {
             "pen_color": "not-a-color",
             "obsolete": 123
         });
-        let (data, migrated) = SettingsData::from_json_value(&raw);
+        let LoadedSettings {
+            data,
+            migrated,
+            invalid,
+        } = SettingsData::from_json_value(&raw);
         assert!(!migrated);
+        assert_eq!(
+            invalid,
+            [
+                "show_control_on_start",
+                "last_tool",
+                "pen_size",
+                "pen_color"
+            ]
+        );
         assert_eq!(data.tool_size(ToolType::Pen), 5);
         assert!(data.show_control_on_start);
         assert_eq!(data.last_tool, ToolType::Pen);
@@ -225,8 +250,12 @@ mod tests {
 
     #[test]
     fn non_object_json_falls_back_to_defaults() {
-        let (data, migrated) = SettingsData::from_json_value(&json!([]));
-        assert!(!migrated);
+        let LoadedSettings {
+            data,
+            migrated,
+            invalid,
+        } = SettingsData::from_json_value(&json!([]));
+        assert!(!migrated && invalid.is_empty());
         assert_eq!(data.tool_size(ToolType::Pen), 5);
     }
 
@@ -249,8 +278,12 @@ mod tests {
             "pen_color": "rgba(12, 34, 56, 0.5)",
             "line_color": "#80AABBCC"
         });
-        let (data, migrated) = SettingsData::from_json_value(&raw);
-        assert!(migrated);
+        let LoadedSettings {
+            data,
+            migrated,
+            invalid,
+        } = SettingsData::from_json_value(&raw);
+        assert!(migrated && invalid.is_empty());
         assert_eq!(data.tool_color(ToolType::Pen), Some("#0c2238"));
         assert_eq!(data.tool_color(ToolType::Line), Some("#aabbcc"));
     }
@@ -264,7 +297,12 @@ mod tests {
             "#80aabbcz",
         ] {
             let raw = json!({ "pen_color": bad });
-            let (data, migrated) = SettingsData::from_json_value(&raw);
+            let LoadedSettings {
+                data,
+                migrated,
+                invalid,
+            } = SettingsData::from_json_value(&raw);
+            assert_eq!(invalid, ["pen_color"]);
             assert!(!migrated, "unexpected migration for {bad}");
             assert_eq!(data.tool_color(ToolType::Pen), Some("#ff0000"), "{bad}");
         }
@@ -281,14 +319,14 @@ mod tests {
             data.set_tool_size(tool, 10.0 + i as f64);
             data.set_tool_color(tool, &format!("#00000{i}"));
         }
-        let (reloaded, migrated) = SettingsData::from_json_value(&data.to_json_value());
-        assert!(!migrated);
-        assert_eq!(reloaded, data);
+        let loaded = SettingsData::from_json_value(&data.to_json_value());
+        assert!(!loaded.migrated && loaded.invalid.is_empty());
+        assert_eq!(loaded.data, data);
     }
 
     #[test]
     fn last_tool_is_parsed_leniently() {
-        let (data, _) = SettingsData::from_json_value(&json!({ "last_tool": " Circle " }));
+        let data = SettingsData::from_json_value(&json!({ "last_tool": " Circle " })).data;
         assert_eq!(data.last_tool, ToolType::Circle);
     }
 }
