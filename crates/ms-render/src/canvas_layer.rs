@@ -5,7 +5,10 @@
 //! - Undo/redo repaint only the area of the strokes that changed, replaying the strokes on top
 //!   of a frozen `base` layer that holds everything beyond undo reach.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use ms_core::{Point, Stroke, UNDO_MAX_DEPTH};
 use tiny_skia::{Pixmap, PixmapMut, Transform};
@@ -13,10 +16,12 @@ use tiny_skia::{Pixmap, PixmapMut, Transform};
 use crate::pixels::{PxRect, copy_rect_to_argb8888, copy_tile_to_argb8888, extract_tile};
 use crate::stroke_renderer::{LogicalRect, render_stroke, stroke_bounds};
 
-/// Minimum intersecting strokes and pixel height to fan out horizontal strips across CPU cores.
+/// Minimum intersecting strokes and pixel height to fan out horizontal bands across CPU cores.
 const PARALLEL_MIN_STROKES: usize = 6;
 const PARALLEL_MIN_HEIGHT: u32 = 256;
-const PARALLEL_MAX_STRIPS: usize = 6;
+const PARALLEL_MAX_WORKERS: usize = 6;
+const PARALLEL_BAND_ROWS: u32 = 64;
+const PARALLEL_WORKER_STACK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct Painted {
@@ -275,8 +280,9 @@ impl CanvasLayer {
     }
 
     /// Rasterizes every stroke in `range` whose bounds intersect `target_rect` into `target`.
-    /// Splits large multi-stroke repaints into disjoint horizontal row strips across scoped
-    /// threads (zero persistent threads, zero extra pixmap allocations).
+    /// Splits large multi-stroke repaints into 64-row horizontal bands across a lazy bounded
+    /// worker pool (zero threads at idle, dynamic band work-stealing, zero per-repaint thread
+    /// spawn jitter).
     fn rasterize_range(
         &mut self,
         target: &mut Pixmap,
@@ -299,18 +305,13 @@ impl CanvasLayer {
         }
         self.strokes_rasterized += to_paint.len();
 
-        let strips = if to_paint.len() >= PARALLEL_MIN_STROKES
+        let use_parallel = to_paint.len() >= PARALLEL_MIN_STROKES
             && target_rect.h >= PARALLEL_MIN_HEIGHT
-        {
-            std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(PARALLEL_MAX_STRIPS)
-                .min((target_rect.h / 128) as usize)
-        } else {
-            1
-        };
+            && target.width() == target_rect.w
+            && target.height() == target_rect.h
+            && std::thread::available_parallelism().map_or(1, usize::from) > 1;
 
-        if strips <= 1 {
+        if !use_parallel {
             let transform = self.transform(target_rect);
             let clip_opt = clipped.then_some(clip);
             let mut pix = target.as_mut();
@@ -320,51 +321,7 @@ impl CanvasLayer {
             return;
         }
 
-        let origin = self.origin;
-        let scale = self.scale;
-        let width = target_rect.w;
-        let total_h = target_rect.h;
-        let rows_per_strip = total_h.div_ceil(strips as u32);
-        let row_bytes = width as usize * 4;
-        let jobs = &to_paint[..];
-
-        std::thread::scope(|scope| {
-            let mut chunks = target
-                .data_mut()
-                .chunks_mut(rows_per_strip as usize * row_bytes)
-                .enumerate();
-            let first = chunks.next();
-            let mut handles = Vec::with_capacity(strips - 1);
-
-            for (idx, strip_data) in chunks {
-                let y0 = idx as u32 * rows_per_strip;
-                let strip_h = (strip_data.len() / row_bytes) as u32;
-                let strip_rect = PxRect {
-                    x: target_rect.x,
-                    y: target_rect.y + y0,
-                    w: width,
-                    h: strip_h,
-                };
-                handles.push(scope.spawn(move || {
-                    render_strip(strip_data, strip_rect, origin, scale, jobs);
-                }));
-            }
-
-            if let Some((_, first_data)) = first {
-                let strip_h = (first_data.len() / row_bytes) as u32;
-                let strip_rect = PxRect {
-                    x: target_rect.x,
-                    y: target_rect.y,
-                    w: width,
-                    h: strip_h,
-                };
-                render_strip(first_data, strip_rect, origin, scale, jobs);
-            }
-
-            for handle in handles {
-                let _ = handle.join();
-            }
-        });
+        StripPool::global().run(target, target_rect, self.origin, self.scale, &to_paint);
     }
 
     /// Incrementally freezes strokes that can no longer be undone, avoiding multi-stroke
@@ -396,6 +353,201 @@ impl CanvasLayer {
         self.rasterize_range(&mut base, full, strokes, self.base_len..target, false);
         self.base = Some(base);
         self.base_len = target;
+    }
+}
+
+struct BandJob {
+    base_ptr: *mut u8,
+    base_len: usize,
+    target_rect: PxRect,
+    row_bytes: usize,
+    bands: usize,
+    next_band: AtomicUsize,
+    origin: Point,
+    scale: f64,
+    jobs_ptr: *const (),
+    jobs_len: usize,
+}
+
+// SAFETY: Every band claims a unique index in `0..bands` via `next_band.fetch_add(1)`,
+// giving each thread strictly disjoint row slices inside `base_ptr[..base_len]`. `jobs_ptr`
+// points to an immutable `&[(&Stroke, LogicalRect)]` (`Stroke: Sync`). `StripPool::run` keeps
+// both allocations borrowed until `WaitGuard` confirms every worker thread has finished.
+unsafe impl Send for BandJob {}
+unsafe impl Sync for BandJob {}
+
+struct PoolState {
+    epoch: u64,
+    job: Option<Arc<BandJob>>,
+    active: usize,
+}
+
+struct StripPool {
+    call_lock: Mutex<()>,
+    shared: Arc<(Mutex<PoolState>, Condvar, Condvar)>,
+    workers: usize,
+}
+
+impl StripPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<StripPool> = OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let desired_bg = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(PARALLEL_MAX_WORKERS)
+            .saturating_sub(1);
+
+        let shared = Arc::new((
+            Mutex::new(PoolState {
+                epoch: 0,
+                job: None,
+                active: 0,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+
+        let mut spawned = 0usize;
+        for idx in 0..desired_bg {
+            let shared_clone = Arc::clone(&shared);
+            let res = std::thread::Builder::new()
+                .name(format!("ms-raster-{idx}"))
+                .stack_size(PARALLEL_WORKER_STACK_BYTES)
+                .spawn(move || Self::worker_loop(shared_clone));
+            if res.is_ok() {
+                spawned += 1;
+            }
+        }
+
+        Self {
+            call_lock: Mutex::new(()),
+            shared,
+            workers: spawned,
+        }
+    }
+
+    fn worker_loop(shared: Arc<(Mutex<PoolState>, Condvar, Condvar)>) {
+        let mut seen_epoch = 0u64;
+        loop {
+            let job = {
+                let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                while state.epoch == seen_epoch {
+                    state = shared.1.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                seen_epoch = state.epoch;
+                // Only join the job if it is still open and has unclaimed bands.
+                // A worker whose wakeup is delayed by OS scheduling is skipped cleanly
+                // instead of stalling the UI thread on a full-pool barrier.
+                let job = state
+                    .job
+                    .as_ref()
+                    .filter(|job| job.next_band.load(Ordering::Relaxed) < job.bands)
+                    .map(Arc::clone);
+                if job.is_some() {
+                    state.active += 1;
+                }
+                job
+            };
+            if let Some(job) = job {
+                let _ = catch_unwind(AssertUnwindSafe(|| Self::execute_bands(&job)));
+                let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                state.active -= 1;
+                if state.active == 0 {
+                    shared.2.notify_one();
+                }
+            }
+        }
+    }
+
+    fn execute_bands(job: &BandJob) {
+        // SAFETY: `StripPool::run` passes a slice pointer to `&[(&Stroke, LogicalRect)]` and
+        // waits for every worker in `WaitGuard::drop` before returning.
+        let jobs = unsafe {
+            std::slice::from_raw_parts(job.jobs_ptr.cast::<(&Stroke, LogicalRect)>(), job.jobs_len)
+        };
+        loop {
+            let idx = job.next_band.fetch_add(1, Ordering::Relaxed);
+            if idx >= job.bands {
+                break;
+            }
+            let y0 = idx as u32 * PARALLEL_BAND_ROWS;
+            let band_h = (job.target_rect.h - y0).min(PARALLEL_BAND_ROWS);
+            let byte_off = y0 as usize * job.row_bytes;
+            let byte_len = band_h as usize * job.row_bytes;
+            debug_assert!(byte_off + byte_len <= job.base_len);
+            // SAFETY: Each `idx` is claimed by at most one thread, so `[byte_off..byte_off+byte_len)`
+            // is strictly disjoint from all other bands and in bounds of `base_ptr[..base_len]`.
+            let strip_data =
+                unsafe { std::slice::from_raw_parts_mut(job.base_ptr.add(byte_off), byte_len) };
+            let strip_rect = PxRect {
+                x: job.target_rect.x,
+                y: job.target_rect.y + y0,
+                w: job.target_rect.w,
+                h: band_h,
+            };
+            render_strip(strip_data, strip_rect, job.origin, job.scale, jobs);
+        }
+    }
+
+    fn run(
+        &self,
+        target: &mut Pixmap,
+        target_rect: PxRect,
+        origin: Point,
+        scale: f64,
+        jobs: &[(&Stroke, LogicalRect)],
+    ) {
+        let _call_guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let data = target.data_mut();
+        let row_bytes = target_rect.w as usize * 4;
+        assert_eq!(data.len(), target_rect.h as usize * row_bytes);
+
+        let bands = target_rect.h.div_ceil(PARALLEL_BAND_ROWS) as usize;
+        let job = Arc::new(BandJob {
+            base_ptr: data.as_mut_ptr(),
+            base_len: data.len(),
+            target_rect,
+            row_bytes,
+            bands,
+            next_band: AtomicUsize::new(0),
+            origin,
+            scale,
+            jobs_ptr: jobs.as_ptr().cast::<()>(),
+            jobs_len: jobs.len(),
+        });
+
+        if self.workers == 0 || bands <= 1 {
+            Self::execute_bands(&job);
+            return;
+        }
+
+        struct WaitGuard<'a> {
+            shared: &'a (Mutex<PoolState>, Condvar, Condvar),
+        }
+        impl Drop for WaitGuard<'_> {
+            fn drop(&mut self) {
+                let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                state.job = None;
+                while state.active > 0 {
+                    state = self.shared.2.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+
+        {
+            let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.active = 0;
+            state.job = Some(Arc::clone(&job));
+            state.epoch = state.epoch.wrapping_add(1);
+            self.shared.1.notify_all();
+        }
+        let _wait = WaitGuard {
+            shared: &self.shared,
+        };
+        Self::execute_bands(&job);
     }
 }
 
@@ -691,6 +843,47 @@ mod tests {
         let mut frame = Pixmap::new(w, h).unwrap();
         for stroke in controller.strokes() {
             render_stroke(&mut frame.as_mut(), stroke, Transform::identity(), None);
+        }
+        let mut expected = vec![0u8; frame.data().len()];
+        copy_rgba_to_argb8888(frame.data(), &mut expected);
+        assert_same(&actual, &expected);
+    }
+
+    #[test]
+    fn parallel_band_repaint_handles_non_aligned_partial_rects_and_fractional_scale() {
+        let mut controller = controller();
+        for i in 0..10 {
+            let y = 18.0 + 33.0 * f64::from(i);
+            draw(
+                &mut controller,
+                if i % 3 == 0 {
+                    ToolType::Eraser
+                } else {
+                    ToolType::Pen
+                },
+                &[(20.0, y), (260.0, y + 40.0)],
+            );
+        }
+        // Large overlapping stroke that will be undone to exercise non-multiple-of-64 partial repaint.
+        draw(
+            &mut controller,
+            ToolType::Pen,
+            &[(40.0, 25.0), (240.0, 310.0)],
+        );
+        let mut layer = CanvasLayer::new(Point::new(10.0, 5.0), 310.0, 330.0, 1.5);
+        layer.sync(controller.strokes());
+        controller.undo();
+        let dirty = layer.sync(controller.strokes()).unwrap();
+        assert!(dirty.h >= PARALLEL_MIN_HEIGHT);
+
+        let (pw, ph) = layer.physical_size();
+        let mut actual = vec![0u8; (pw * ph * 4) as usize];
+        layer.paint(None, PxRect::full(pw, ph), &mut actual);
+
+        let mut frame = Pixmap::new(pw, ph).unwrap();
+        let tf = Transform::from_translate(-10.0, -5.0).post_scale(1.5, 1.5);
+        for stroke in controller.strokes() {
+            render_stroke(&mut frame.as_mut(), stroke, tf, None);
         }
         let mut expected = vec![0u8; frame.data().len()];
         copy_rgba_to_argb8888(frame.data(), &mut expected);
