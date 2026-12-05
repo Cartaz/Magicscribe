@@ -152,7 +152,11 @@ impl CanvasLayer {
             .and_then(|bounds| self.to_px(bounds));
 
         if strokes.is_empty() {
+            let had_pixels = self.holds_pixels();
             self.release_layers();
+            if had_pixels {
+                reclaim_freed_heap();
+            }
             return dirty;
         }
         if self.base_len > common {
@@ -353,6 +357,30 @@ impl CanvasLayer {
         self.rasterize_range(&mut base, full, strokes, self.base_len..target, false);
         self.base = Some(base);
         self.base_len = target;
+    }
+}
+
+impl Drop for CanvasLayer {
+    fn drop(&mut self) {
+        if self.holds_pixels() {
+            self.release_layers();
+            reclaim_freed_heap();
+        }
+    }
+}
+
+/// Returns large freed `Pixmap` allocations held in glibc's heap arenas back to the OS
+/// when a canvas is cleared or dropped, keeping post-clear RSS near idle.
+fn reclaim_freed_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint that releases unused heap pages.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
     }
 }
 
