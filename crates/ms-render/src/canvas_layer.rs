@@ -8,10 +8,15 @@
 use std::rc::Rc;
 
 use ms_core::{Point, Stroke, UNDO_MAX_DEPTH};
-use tiny_skia::{Pixmap, Transform};
+use tiny_skia::{Pixmap, PixmapMut, Transform};
 
 use crate::pixels::{PxRect, copy_rect_to_argb8888, copy_tile_to_argb8888, extract_tile};
 use crate::stroke_renderer::{LogicalRect, render_stroke, stroke_bounds};
+
+/// Minimum intersecting strokes and pixel height to fan out horizontal strips across CPU cores.
+const PARALLEL_MIN_STROKES: usize = 6;
+const PARALLEL_MIN_HEIGHT: u32 = 256;
+const PARALLEL_MAX_STRIPS: usize = 6;
 
 #[derive(Debug, Clone, Copy)]
 struct Painted {
@@ -219,11 +224,14 @@ impl CanvasLayer {
 
     fn append(&mut self, strokes: &[Rc<Stroke>], from: usize) {
         let full = self.full();
-        let transform = self.transform(full);
         // When rebuilding from scratch beyond undo reach (e.g. undo of ClearAll or monitor
         // scale change with >50 strokes), rasterize the frozen prefix once into `base` and
         // copy it to `committed` instead of rasterizing the prefix twice.
-        if from == 0 && self.committed.is_none() && self.base.is_none() && strokes.len() > self.undo_reach {
+        if from == 0
+            && self.committed.is_none()
+            && self.base.is_none()
+            && strokes.len() > self.undo_reach
+        {
             let target = strokes.len() - self.undo_reach;
             self.advance_base_to(strokes, target);
             let Some(mut layer) = self
@@ -233,15 +241,7 @@ impl CanvasLayer {
             else {
                 return;
             };
-            for (i, stroke) in strokes[target..].iter().enumerate() {
-                if self.painted[target + i]
-                    .bounds
-                    .is_some_and(|b| self.to_px(b).is_some())
-                {
-                    render_stroke(&mut layer.as_mut(), stroke, transform, None);
-                    self.strokes_rasterized += 1;
-                }
-            }
+            self.rasterize_range(&mut layer, full, strokes, target..strokes.len(), false);
             self.committed = Some(layer);
             return;
         }
@@ -253,15 +253,7 @@ impl CanvasLayer {
         else {
             return;
         };
-        for (i, stroke) in strokes[from..].iter().enumerate() {
-            if self.painted[from + i]
-                .bounds
-                .is_some_and(|b| self.to_px(b).is_some())
-            {
-                render_stroke(&mut layer.as_mut(), stroke, transform, None);
-                self.strokes_rasterized += 1;
-            }
-        }
+        self.rasterize_range(&mut layer, full, strokes, from..strokes.len(), false);
         self.committed = Some(layer);
     }
 
@@ -269,14 +261,7 @@ impl CanvasLayer {
         let Some(mut tile) = Self::tile(self.base.as_ref(), rect) else {
             return;
         };
-        let clip = self.to_logical(rect);
-        let transform = self.transform(rect);
-        for i in self.base_len..strokes.len() {
-            if self.painted[i].bounds.is_some_and(|b| b.intersects(&clip)) {
-                render_stroke(&mut tile.as_mut(), &strokes[i], transform, Some(clip));
-                self.strokes_rasterized += 1;
-            }
-        }
+        self.rasterize_range(&mut tile, rect, strokes, self.base_len..strokes.len(), true);
         let full = self.full();
         if self.committed.is_none() {
             self.committed = Pixmap::new(full.w, full.h);
@@ -287,6 +272,99 @@ impl CanvasLayer {
                 layer.data_mut()[rect.row_bytes(row, full.w)].copy_from_slice(&tile.data()[src]);
             }
         }
+    }
+
+    /// Rasterizes every stroke in `range` whose bounds intersect `target_rect` into `target`.
+    /// Splits large multi-stroke repaints into disjoint horizontal row strips across scoped
+    /// threads (zero persistent threads, zero extra pixmap allocations).
+    fn rasterize_range(
+        &mut self,
+        target: &mut Pixmap,
+        target_rect: PxRect,
+        strokes: &[Rc<Stroke>],
+        range: std::ops::Range<usize>,
+        clipped: bool,
+    ) {
+        let clip = self.to_logical(target_rect);
+        let mut to_paint: Vec<(&Stroke, LogicalRect)> = Vec::new();
+        for i in range {
+            if let Some(bounds) = self.painted[i].bounds
+                && bounds.intersects(&clip)
+            {
+                to_paint.push((&strokes[i], bounds));
+            }
+        }
+        if to_paint.is_empty() {
+            return;
+        }
+        self.strokes_rasterized += to_paint.len();
+
+        let strips = if to_paint.len() >= PARALLEL_MIN_STROKES
+            && target_rect.h >= PARALLEL_MIN_HEIGHT
+        {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(PARALLEL_MAX_STRIPS)
+                .min((target_rect.h / 128) as usize)
+        } else {
+            1
+        };
+
+        if strips <= 1 {
+            let transform = self.transform(target_rect);
+            let clip_opt = clipped.then_some(clip);
+            let mut pix = target.as_mut();
+            for &(stroke, _) in &to_paint {
+                render_stroke(&mut pix, stroke, transform, clip_opt);
+            }
+            return;
+        }
+
+        let origin = self.origin;
+        let scale = self.scale;
+        let width = target_rect.w;
+        let total_h = target_rect.h;
+        let rows_per_strip = total_h.div_ceil(strips as u32);
+        let row_bytes = width as usize * 4;
+        let jobs = &to_paint[..];
+
+        std::thread::scope(|scope| {
+            let mut chunks = target
+                .data_mut()
+                .chunks_mut(rows_per_strip as usize * row_bytes)
+                .enumerate();
+            let first = chunks.next();
+            let mut handles = Vec::with_capacity(strips - 1);
+
+            for (idx, strip_data) in chunks {
+                let y0 = idx as u32 * rows_per_strip;
+                let strip_h = (strip_data.len() / row_bytes) as u32;
+                let strip_rect = PxRect {
+                    x: target_rect.x,
+                    y: target_rect.y + y0,
+                    w: width,
+                    h: strip_h,
+                };
+                handles.push(scope.spawn(move || {
+                    render_strip(strip_data, strip_rect, origin, scale, jobs);
+                }));
+            }
+
+            if let Some((_, first_data)) = first {
+                let strip_h = (first_data.len() / row_bytes) as u32;
+                let strip_rect = PxRect {
+                    x: target_rect.x,
+                    y: target_rect.y,
+                    w: width,
+                    h: strip_h,
+                };
+                render_strip(first_data, strip_rect, origin, scale, jobs);
+            }
+
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
     }
 
     /// Incrementally freezes strokes that can no longer be undone, avoiding multi-stroke
@@ -301,29 +379,49 @@ impl CanvasLayer {
 
     fn advance_base_to(&mut self, strokes: &[Rc<Stroke>], target: usize) {
         let full = self.full();
-        let transform = self.transform(full);
-        let mut base = self.base.take();
-        for (i, stroke) in strokes[self.base_len..target].iter().enumerate() {
-            if !self.painted[self.base_len + i]
-                .bounds
-                .is_some_and(|b| self.to_px(b).is_some())
-            {
-                continue;
-            }
-            let layer = match &mut base {
-                Some(layer) => layer,
-                None => {
-                    let Some(pixmap) = Pixmap::new(full.w, full.h) else {
-                        return;
-                    };
-                    base.insert(pixmap)
-                }
-            };
-            render_stroke(&mut layer.as_mut(), stroke, transform, None);
-            self.strokes_rasterized += 1;
+        let clip = self.to_logical(full);
+        let any_on_monitor = (self.base_len..target)
+            .any(|i| self.painted[i].bounds.is_some_and(|b| b.intersects(&clip)));
+        if !any_on_monitor {
+            self.base_len = target;
+            return;
         }
-        self.base = base;
+        let Some(mut base) = self
+            .base
+            .take()
+            .or_else(|| Pixmap::new(full.w, full.h))
+        else {
+            return;
+        };
+        self.rasterize_range(&mut base, full, strokes, self.base_len..target, false);
+        self.base = Some(base);
         self.base_len = target;
+    }
+}
+
+fn render_strip(
+    strip_data: &mut [u8],
+    strip_rect: PxRect,
+    origin: Point,
+    scale: f64,
+    jobs: &[(&Stroke, LogicalRect)],
+) {
+    let Some(mut pix) = PixmapMut::from_bytes(strip_data, strip_rect.w, strip_rect.h) else {
+        return;
+    };
+    let strip_clip = LogicalRect {
+        x: f64::from(strip_rect.x) / scale + origin.x,
+        y: f64::from(strip_rect.y) / scale + origin.y,
+        w: f64::from(strip_rect.w) / scale,
+        h: f64::from(strip_rect.h) / scale,
+    };
+    let transform = Transform::from_translate(-(origin.x as f32), -(origin.y as f32))
+        .post_scale(scale as f32, scale as f32)
+        .post_translate(-(strip_rect.x as f32), -(strip_rect.y as f32));
+    for &(stroke, bounds) in jobs {
+        if bounds.intersects(&strip_clip) {
+            render_stroke(&mut pix, stroke, transform, Some(strip_clip));
+        }
     }
 }
 
@@ -565,5 +663,37 @@ mod tests {
         assert_eq!(alpha(60, 40), 0);
         assert!(layer.set_geometry(Point::new(1920.0, 100.0), 64.0, 64.0, 2.0));
         assert!(!layer.holds_pixels());
+    }
+
+    #[test]
+    fn parallel_strip_render_matches_single_threaded_reference() {
+        let mut controller = controller();
+        for i in 0..12 {
+            let y = 20.0 + 35.0 * f64::from(i);
+            let tool = match i % 4 {
+                0 => ToolType::Pen,
+                1 => ToolType::Smooth,
+                2 => ToolType::Circle,
+                _ => ToolType::Eraser,
+            };
+            draw(
+                &mut controller,
+                tool,
+                &[(15.0, y), (200.0, y + 60.0), (460.0, y - 10.0)],
+            );
+        }
+        let (w, h) = (512u32, 512u32);
+        let mut layer = CanvasLayer::new(Point::new(0.0, 0.0), f64::from(w), f64::from(h), 1.0);
+        layer.sync(controller.strokes());
+        let mut actual = vec![0u8; (w * h * 4) as usize];
+        layer.paint(None, PxRect::full(w, h), &mut actual);
+
+        let mut frame = Pixmap::new(w, h).unwrap();
+        for stroke in controller.strokes() {
+            render_stroke(&mut frame.as_mut(), stroke, Transform::identity(), None);
+        }
+        let mut expected = vec![0u8; frame.data().len()];
+        copy_rgba_to_argb8888(frame.data(), &mut expected);
+        assert_same(&actual, &expected);
     }
 }
