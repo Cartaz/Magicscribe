@@ -220,6 +220,32 @@ impl CanvasLayer {
     fn append(&mut self, strokes: &[Rc<Stroke>], from: usize) {
         let full = self.full();
         let transform = self.transform(full);
+        // When rebuilding from scratch beyond undo reach (e.g. undo of ClearAll or monitor
+        // scale change with >50 strokes), rasterize the frozen prefix once into `base` and
+        // copy it to `committed` instead of rasterizing the prefix twice.
+        if from == 0 && self.committed.is_none() && self.base.is_none() && strokes.len() > self.undo_reach {
+            let target = strokes.len() - self.undo_reach;
+            self.advance_base_to(strokes, target);
+            let Some(mut layer) = self
+                .base
+                .clone()
+                .or_else(|| Pixmap::new(full.w, full.h))
+            else {
+                return;
+            };
+            for (i, stroke) in strokes[target..].iter().enumerate() {
+                if self.painted[target + i]
+                    .bounds
+                    .is_some_and(|b| self.to_px(b).is_some())
+                {
+                    render_stroke(&mut layer.as_mut(), stroke, transform, None);
+                    self.strokes_rasterized += 1;
+                }
+            }
+            self.committed = Some(layer);
+            return;
+        }
+
         let Some(mut layer) = self
             .committed
             .take()
@@ -227,9 +253,14 @@ impl CanvasLayer {
         else {
             return;
         };
-        for stroke in &strokes[from..] {
-            render_stroke(&mut layer.as_mut(), stroke, transform, None);
-            self.strokes_rasterized += 1;
+        for (i, stroke) in strokes[from..].iter().enumerate() {
+            if self.painted[from + i]
+                .bounds
+                .is_some_and(|b| self.to_px(b).is_some())
+            {
+                render_stroke(&mut layer.as_mut(), stroke, transform, None);
+                self.strokes_rasterized += 1;
+            }
         }
         self.committed = Some(layer);
     }
@@ -258,22 +289,40 @@ impl CanvasLayer {
         }
     }
 
-    /// Freezes the strokes that can no longer be undone, keeping replays short.
+    /// Incrementally freezes strokes that can no longer be undone, avoiding multi-stroke
+    /// stall spikes and capping undo replay depth to `undo_reach`.
     fn advance_base(&mut self, strokes: &[Rc<Stroke>]) {
-        if strokes.len() - self.base_len <= 2 * self.undo_reach {
+        if strokes.len() <= self.base_len + self.undo_reach {
             return;
         }
         let target = strokes.len() - self.undo_reach;
+        self.advance_base_to(strokes, target);
+    }
+
+    fn advance_base_to(&mut self, strokes: &[Rc<Stroke>], target: usize) {
         let full = self.full();
         let transform = self.transform(full);
-        let Some(mut base) = self.base.take().or_else(|| Pixmap::new(full.w, full.h)) else {
-            return;
-        };
-        for stroke in &strokes[self.base_len..target] {
-            render_stroke(&mut base.as_mut(), stroke, transform, None);
+        let mut base = self.base.take();
+        for (i, stroke) in strokes[self.base_len..target].iter().enumerate() {
+            if !self.painted[self.base_len + i]
+                .bounds
+                .is_some_and(|b| self.to_px(b).is_some())
+            {
+                continue;
+            }
+            let layer = match &mut base {
+                Some(layer) => layer,
+                None => {
+                    let Some(pixmap) = Pixmap::new(full.w, full.h) else {
+                        return;
+                    };
+                    base.insert(pixmap)
+                }
+            };
+            render_stroke(&mut layer.as_mut(), stroke, transform, None);
             self.strokes_rasterized += 1;
         }
-        self.base = Some(base);
+        self.base = base;
         self.base_len = target;
     }
 }
