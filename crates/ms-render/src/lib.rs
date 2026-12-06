@@ -7,6 +7,7 @@
 pub mod canvas_layer;
 pub mod chrome_renderer;
 pub mod eraser_cursor;
+pub mod gpu;
 pub mod live_stroke;
 pub mod pixels;
 pub mod stroke_renderer;
@@ -16,6 +17,7 @@ pub use chrome_renderer::{
     ChromeRenderer, ControlRenderState, FLOATING_DOT_CENTER, TOOLTIP_HEIGHT,
 };
 pub use eraser_cursor::{EraserCursorImage, create_eraser_cursor};
+pub use gpu::{GpuCanvas, GpuContext};
 pub use live_stroke::LiveStroke;
 pub use pixels::{
     PxRect, copy_rect_to_argb8888, copy_rgba_to_argb8888, copy_tile_to_argb8888, extract_tile,

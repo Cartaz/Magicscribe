@@ -1,10 +1,15 @@
 //! Layer-shell surfaces: one overlay per monitor plus the toolbar, palette and tooltip.
 
+use std::cell::OnceCell;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::rc::Rc;
+
 use ms_core::layout::Rect;
 use ms_core::{Point, Stroke};
 use ms_render::{
-    CanvasLayer, ChromeRenderer, LogicalRect, PxRect, copy_rect_to_argb8888, copy_tile_to_argb8888,
-    extract_tile,
+    CanvasLayer, ChromeRenderer, GpuCanvas, GpuContext, LogicalRect, PxRect,
+    copy_rect_to_argb8888, copy_tile_to_argb8888, extract_tile, stroke_bounds,
 };
 use smithay_client_toolkit::{
     compositor::{CompositorState, FrameCallbackData, Region},
@@ -16,10 +21,10 @@ use smithay_client_toolkit::{
     },
     shm::Shm,
 };
-use std::rc::Rc;
 use tiny_skia::{Pixmap, PixmapMut};
+use tracing::warn;
 use wayland_client::{
-    QueueHandle,
+    Proxy, QueueHandle,
     globals::GlobalList,
     protocol::{wl_output::WlOutput, wl_surface::WlSurface},
 };
@@ -50,10 +55,16 @@ pub struct SurfaceFactory {
     layer_shell: LayerShell,
     fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
+    display_ptr: Option<NonNull<c_void>>,
+    gpu: OnceCell<Option<Rc<GpuContext>>>,
 }
 
 impl SurfaceFactory {
-    pub fn bind(globals: &GlobalList, qh: &QueueHandle<WaylandApp>) -> Result<Self, String> {
+    pub fn bind(
+        globals: &GlobalList,
+        qh: &QueueHandle<WaylandApp>,
+        display_ptr: *mut c_void,
+    ) -> Result<Self, String> {
         Ok(Self {
             compositor: CompositorState::bind(globals, qh)
                 .map_err(|err| format!("wl_compositor: {err}"))?,
@@ -62,7 +73,20 @@ impl SurfaceFactory {
                 .map_err(|err| format!("zwlr_layer_shell_v1: {err}"))?,
             fractional_scale_manager: globals.bind(qh, 1..=1, ()).ok(),
             viewporter: globals.bind(qh, 1..=1, ()).ok(),
+            display_ptr: NonNull::new(display_ptr),
+            gpu: OnceCell::new(),
         })
+    }
+
+    /// Lazily initializes the shared Vulkan `wgpu` device on first ink draw so cold-start
+    /// latency and idle RSS remain minimal until annotations are actually drawn.
+    pub fn gpu_context(&self) -> Option<&Rc<GpuContext>> {
+        self.display_ptr?;
+        self.gpu.get_or_init(|| GpuContext::new().map(Rc::new)).as_ref()
+    }
+
+    pub fn display_ptr(&self) -> Option<NonNull<c_void>> {
+        self.display_ptr
     }
 
     fn create(
@@ -192,16 +216,27 @@ pub struct Ink<'a> {
     pub live: Option<(&'a Stroke, LogicalRect)>,
 }
 
+struct GpuOverlay {
+    ctx: Rc<GpuContext>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    canvas: GpuCanvas,
+}
+
 /// Transparent drawing surface covering one monitor.
 pub struct OverlayView {
     pub output_id: u32,
     pub output: WlOutput,
     pub output_name: Option<String>,
+    /// Declared BEFORE `shell` so `wgpu::Surface` is always destroyed before `WlSurface`.
+    gpu: Option<GpuOverlay>,
+    gpu_disabled: bool,
     pub shell: ShellSurface,
+    /// CPU geometry & fallback raster cache (used when Vulkan/PreMultiplied is unavailable).
     pub canvas: CanvasLayer,
-    /// Full-size buffers, held only while there is ink on this monitor.
+    /// Full-size shm buffers, held only on CPU fallback while there is ink on this monitor.
     ring: Option<BufferRing>,
-    /// 1×1 transparent buffer stretched over the monitor when there is no ink.
+    /// 1×1 transparent buffer stretched over the monitor before GPU init (or on CPU fallback).
     blank: Option<BufferRing>,
     showing_blank: bool,
     pending: Option<PxRect>,
@@ -237,6 +272,8 @@ impl OverlayView {
             output_id,
             output,
             output_name,
+            gpu: None,
+            gpu_disabled: false,
             shell,
             canvas: CanvasLayer::new(
                 geometry.origin,
@@ -258,6 +295,10 @@ impl OverlayView {
         let changed = self
             .canvas
             .set_geometry(origin, f64::from(width), f64::from(height), scale);
+        if let Some(gpu) = &mut self.gpu {
+            gpu.canvas
+                .set_geometry(origin, f64::from(width), f64::from(height), scale);
+        }
         if changed {
             self.ring = None;
             self.showing_blank = false;
@@ -291,6 +332,36 @@ impl OverlayView {
         let live = ink
             .live
             .filter(|(_, bounds)| ink.visible && self.canvas.to_px(*bounds).is_some());
+
+        // If GPU overlay is already active on this wl_surface, keep rendering through Vulkan.
+        if self.gpu.is_some() {
+            self.draw_gpu(qh, ink, live);
+            return;
+        }
+
+        // Check whether any ink needs to be shown on this monitor before initializing Vulkan.
+        let has_monitor_strokes = ink.visible
+            && ink
+                .strokes
+                .iter()
+                .any(|s| stroke_bounds(s).and_then(|b| self.canvas.to_px(b)).is_some());
+
+        if live.is_none() && !has_monitor_strokes {
+            let _ = self.canvas.sync(ink.strokes);
+            self.draw_blank(factory, qh);
+            return;
+        }
+
+        // Lazily initialize Vulkan wgpu surface on first ink for this monitor.
+        if !self.gpu_disabled && self.try_init_gpu(factory) {
+            self.blank = None;
+            self.ring = None;
+            self.canvas.sync(&[]);
+            self.draw_gpu(qh, ink, live);
+            return;
+        }
+
+        // Transparent CPU fallback (wl_shm + CanvasLayer).
         if let Some(changed) = self.canvas.sync(ink.strokes) {
             changed.add_to(&mut self.pending);
         }
@@ -319,6 +390,115 @@ impl OverlayView {
             self.needs_draw = true;
         }
         self.shell.commit_frame(qh);
+    }
+
+    fn try_init_gpu(&mut self, factory: &SurfaceFactory) -> bool {
+        let Some(display_ptr) = factory.display_ptr() else {
+            self.gpu_disabled = true;
+            return false;
+        };
+        let Some(ctx) = factory.gpu_context().cloned() else {
+            self.gpu_disabled = true;
+            return false;
+        };
+        let Some(surface_ptr) = NonNull::new(self.shell.surface().id().as_ptr().cast::<c_void>())
+        else {
+            self.gpu_disabled = true;
+            return false;
+        };
+        let (width, height) = self.canvas.physical_size();
+        // SAFETY: `display_ptr` outlives `WaylandApp` and `gpu` is dropped before `shell`.
+        let Some((surface, config)) =
+            (unsafe { ctx.create_wayland_surface(display_ptr, surface_ptr, width, height) })
+        else {
+            self.gpu_disabled = true;
+            return false;
+        };
+        let (lw, lh) = self.canvas.logical_size();
+        let canvas = GpuCanvas::new(self.canvas.origin(), lw, lh, self.canvas.scale());
+        self.gpu = Some(GpuOverlay {
+            ctx,
+            surface,
+            config,
+            canvas,
+        });
+        true
+    }
+
+    fn draw_gpu(
+        &mut self,
+        qh: &QueueHandle<WaylandApp>,
+        ink: Ink<'_>,
+        live: Option<(&Stroke, LogicalRect)>,
+    ) {
+        let (width, height) = self.canvas.physical_size();
+        let (lw, lh) = self.logical_size();
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+        let show_blank_already =
+            live.is_none() && (!ink.visible || ink.strokes.is_empty()) && self.showing_blank;
+        if show_blank_already {
+            let _ = gpu.canvas.sync(&gpu.ctx, ink.strokes);
+            self.pending = None;
+            return;
+        }
+
+        if gpu.config.width != width || gpu.config.height != height {
+            gpu.config.width = width.max(1);
+            gpu.config.height = height.max(1);
+            gpu.surface.configure(gpu.ctx.device(), &gpu.config);
+        }
+
+        let frame = match gpu.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+                gpu.surface.configure(gpu.ctx.device(), &gpu.config);
+                match gpu.surface.get_current_texture() {
+                    Ok(f) => f,
+                    Err(err) => {
+                        warn!("wgpu::Surface get_current_texture retry fallito: {err}");
+                        self.needs_draw = true;
+                        return;
+                    }
+                }
+            }
+            Err(wgpu::SurfaceError::Timeout) => {
+                self.needs_draw = true;
+                return;
+            }
+            Err(err) => {
+                warn!("wgpu::Surface errore: {err}");
+                self.needs_draw = true;
+                return;
+            }
+        };
+
+        let view = frame.texture.create_view(&Default::default());
+        let dst_tex = gpu
+            .config
+            .usage
+            .contains(wgpu::TextureUsages::COPY_DST)
+            .then_some(&frame.texture);
+        let _ = gpu.canvas.sync_and_present(
+            &gpu.ctx,
+            ink.strokes,
+            ink.visible,
+            dst_tex,
+            &view,
+            live.map(|(s, _)| s),
+            false,
+        );
+        self.showing_blank = live.is_none() && !(ink.visible && gpu.canvas.holds_pixels());
+        self.pending = None;
+
+        // `frame.present()` invokes `wl_surface_attach` + `wl_surface_commit` inside Vulkan,
+        // so viewport destination and the frame callback are armed right before presenting.
+        self.shell.set_logical_size(lw, lh);
+        let wl_surface = self.shell.surface();
+        wl_surface.frame(qh, FrameCallbackData(wl_surface.clone()));
+        self.shell.waiting_frame = true;
+        frame.present();
     }
 
     fn draw_blank(&mut self, factory: &SurfaceFactory, qh: &QueueHandle<WaylandApp>) {

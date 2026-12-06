@@ -110,8 +110,9 @@ impl WaylandApp {
         qh: QueueHandle<Self>,
         loop_handle: LoopHandle<'static, Self>,
         settings_store: SettingsStore,
+        display_ptr: *mut std::ffi::c_void,
     ) -> Result<Self, String> {
-        let factory = SurfaceFactory::bind(globals, &qh)?;
+        let factory = SurfaceFactory::bind(globals, &qh, display_ptr)?;
         let output_order_object = globals.bind(&qh, 1..=1, ()).ok();
         Ok(Self {
             exit: false,
