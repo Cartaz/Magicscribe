@@ -106,17 +106,21 @@ impl SurfaceFactory {
     }
 
     pub fn holds_gpu(&self) -> bool {
-        matches!(*self.gpu.borrow(), GpuState::Ready(_))
+        matches!(&*self.gpu.borrow(), GpuState::Ready(ctx) if !ctx.is_lost())
     }
 
     /// Drops the Vulkan device (about 47 MB of driver memory) once no overlay uses it; the
-    /// next ink starts it again.
+    /// next ink starts it again. A lost device is never started again.
     pub fn release_gpu(&self) {
         let mut state = self.gpu.borrow_mut();
         if let GpuState::Ready(ctx) = &*state
             && Rc::strong_count(ctx) == 1
         {
-            *state = GpuState::NotStarted;
+            *state = if ctx.is_lost() {
+                GpuState::Unavailable
+            } else {
+                GpuState::NotStarted
+            };
         }
     }
 
@@ -271,6 +275,8 @@ pub struct OverlayView {
     /// The `wl_surface` still carries a swapchain abandoned after a GPU loss: the overlay has
     /// to be recreated.
     broken: bool,
+    /// The last swapchain image request timed out; a second timeout in a row means CPU.
+    acquire_timed_out: bool,
     pub shell: ShellSurface,
     /// CPU geometry & fallback raster cache (used when Vulkan/PreMultiplied is unavailable).
     pub canvas: CanvasLayer,
@@ -315,6 +321,7 @@ impl OverlayView {
             gpu: None,
             gpu_disabled: false,
             broken: false,
+            acquire_timed_out: false,
             shell,
             canvas: CanvasLayer::new(
                 geometry.origin,
@@ -515,13 +522,23 @@ impl OverlayView {
         };
         let frame = match frame {
             Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Timeout) if !self.acquire_timed_out => {
+                // The compositor held every image for a moment: keep the canvas work and try
+                // again shortly (see `wants_retry`).
+                warn!("Swapchain Vulkan in timeout, riprovo al prossimo frame");
+                gpu.canvas.submit(&ctx, enc, false);
+                self.acquire_timed_out = true;
+                self.needs_draw = true;
+                return true;
+            }
             Err(err) => {
-                // A timeout already blocked for a second: do not risk another one.
+                // A second timeout in a row would block for another second: give up on Vulkan.
                 warn!("Swapchain Vulkan inutilizzabile ({err}), uso il renderer CPU");
                 self.fall_back_to_cpu();
                 return false;
             }
         };
+        self.acquire_timed_out = false;
 
         let view = frame.texture.create_view(&Default::default());
         let dst_tex = config
@@ -562,6 +579,12 @@ impl OverlayView {
         true
     }
 
+    /// Whether the last draw skipped its frame after a swapchain timeout and should be retried
+    /// without waiting for input.
+    pub fn wants_retry(&self) -> bool {
+        self.acquire_timed_out && self.needs_draw
+    }
+
     /// Whether the overlay must be replaced by a new one (see `broken`).
     pub fn is_broken(&self) -> bool {
         self.broken
@@ -584,6 +607,7 @@ impl OverlayView {
     /// Switches this monitor to the CPU renderer for good.
     fn fall_back_to_cpu(&mut self) {
         self.gpu = None;
+        self.acquire_timed_out = false;
         self.gpu_disabled = true;
         self.showing_blank = false;
     }

@@ -2,7 +2,8 @@
 //!
 //! Renders all six MagicScribe tools (`Pen`, `Smooth`, `Eraser`, `Line`, `Rect`, `Circle`) in
 //! 1× analytical SDF anti-aliasing with per-stroke monotonic depth bands (`CompareFunction::Greater`)
-//! so overlapping segments within a stroke union seamlessly with zero double-blending artifacts,
+//! so overlapping segments within a stroke blend once where they are fully covered (only the
+//! anti-aliased fringe where two segments meet can blend twice, about 0.3/255 on average),
 //! scissored in-place updates (`LoadOp::Load`) without MSAA or scratch textures, single-submit
 //! `sync_and_present`, and full texture release on clear/drop.
 

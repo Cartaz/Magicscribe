@@ -40,6 +40,8 @@ const CLOSE_GRACE: Duration = Duration::from_millis(250);
 /// How long the Vulkan device stays alive without ink. Starting it again costs ~15 ms on the
 /// next first stroke, so it is kept while the user is likely to draw again.
 const GPU_IDLE_RELEASE: Duration = Duration::from_secs(10);
+/// Wait before asking again for a swapchain image after a timeout.
+const ACQUIRE_RETRY: Duration = Duration::from_millis(16);
 
 /// External events delivered into the main loop from D-Bus workers and signals.
 #[derive(Debug, Clone)]
@@ -104,6 +106,7 @@ pub struct WaylandApp {
     hover_generation: u64,
     /// Last time an overlay used the Vulkan device, while a release is scheduled.
     gpu_last_used: Option<Instant>,
+    acquire_retry_armed: bool,
 
     pulse_origin: Instant,
     pulse_timer_armed: bool,
@@ -157,6 +160,7 @@ impl WaylandApp {
             drag: None,
             hover_generation: 0,
             gpu_last_used: None,
+            acquire_retry_armed: false,
             pulse_origin: Instant::now(),
             pulse_timer_armed: false,
         })
@@ -569,6 +573,25 @@ impl WaylandApp {
     }
 
     /// Releases the Vulkan device once no overlay has used it for [`GPU_IDLE_RELEASE`].
+    /// Draws again soon when an overlay skipped its frame after a swapchain timeout, so the
+    /// ink shows up even if no input follows.
+    pub(crate) fn schedule_acquire_retry(&mut self) {
+        if self.acquire_retry_armed || !self.overlays.iter().any(OverlayView::wants_retry) {
+            return;
+        }
+        self.acquire_retry_armed = self
+            .loop_handle
+            .insert_source(
+                Timer::from_duration(ACQUIRE_RETRY),
+                |_, _, app: &mut Self| {
+                    app.acquire_retry_armed = false;
+                    app.draw_overlays();
+                    TimeoutAction::Drop
+                },
+            )
+            .is_ok();
+    }
+
     pub(crate) fn schedule_gpu_release(&mut self) {
         if !self.factory.holds_gpu() {
             return;
@@ -582,8 +605,7 @@ impl WaylandApp {
         if self.gpu_last_used.is_some() {
             return;
         }
-        self.gpu_last_used = Some(Instant::now());
-        let _ = self.loop_handle.insert_source(
+        let armed = self.loop_handle.insert_source(
             Timer::from_duration(GPU_IDLE_RELEASE),
             |_, _, app: &mut Self| {
                 let Some(last_used) = app.gpu_last_used else {
@@ -606,6 +628,9 @@ impl WaylandApp {
                 TimeoutAction::Drop
             },
         );
+        if armed.is_ok() {
+            self.gpu_last_used = Some(Instant::now());
+        }
     }
 
     /// Hides the tooltip until another control is hovered.
