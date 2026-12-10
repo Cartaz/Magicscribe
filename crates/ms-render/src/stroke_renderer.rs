@@ -231,8 +231,8 @@ fn rasterize_disk(
                             let dx = rx as f32 - rel_cx;
                             let d2 = dx * dx + dy2;
                             if d2 < r_out2 {
-                                let c = ((r_out - d2.sqrt()).clamp(0.0, max_cov) * 255.0 + 0.5)
-                                    as u8;
+                                let c =
+                                    ((r_out - d2.sqrt()).clamp(0.0, max_cov) * 255.0 + 0.5) as u8;
                                 if c > row[rx] {
                                     row[rx] = c;
                                     new_aa |= 1u64 << rx;
@@ -433,8 +433,7 @@ fn composite_tile(
                 if fm == 0 && am == 0 {
                     continue;
                 }
-                let dst_row =
-                    &mut dst[((tile_y0 + ry) * pix_w + tile_x0) * 4..][..tw_usize * 4];
+                let dst_row = &mut dst[((tile_y0 + ry) * pix_w + tile_x0) * 4..][..tw_usize * 4];
                 let pixels = dst_row.as_chunks_mut::<4>().0;
                 while fm != 0 {
                     let s = fm.trailing_zeros() as usize;
@@ -466,8 +465,7 @@ fn composite_tile(
                 if fm == 0 && am == 0 {
                     continue;
                 }
-                let dst_row =
-                    &mut dst[((tile_y0 + ry) * pix_w + tile_x0) * 4..][..tw_usize * 4];
+                let dst_row = &mut dst[((tile_y0 + ry) * pix_w + tile_x0) * 4..][..tw_usize * 4];
                 let pixels = dst_row.as_chunks_mut::<4>().0;
                 while fm != 0 {
                     let s = fm.trailing_zeros() as usize;
@@ -708,8 +706,12 @@ fn rasterize_polyline_capsules(
             min_y = min_y.min(py);
             max_y = max_y.max(py);
         }
-        let bx0 = (min_x - r_out).floor().clamp(clip_x0 as f32, clip_x1 as f32) as u32;
-        let by0 = (min_y - r_out).floor().clamp(clip_y0 as f32, clip_y1 as f32) as u32;
+        let bx0 = (min_x - r_out)
+            .floor()
+            .clamp(clip_x0 as f32, clip_x1 as f32) as u32;
+        let by0 = (min_y - r_out)
+            .floor()
+            .clamp(clip_y0 as f32, clip_y1 as f32) as u32;
         let bx1 = (max_x + r_out).ceil().clamp(clip_x0 as f32, clip_x1 as f32) as u32;
         let by1 = (max_y + r_out).ceil().clamp(clip_y0 as f32, clip_y1 as f32) as u32;
         if bx0 < bx1 && by0 < by1 {
@@ -1239,7 +1241,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(interior_mismatches, 0, "interior pixel mismatch vs tiny-skia");
+        assert_eq!(
+            interior_mismatches, 0,
+            "interior pixel mismatch vs tiny-skia"
+        );
         assert!(rim_diffs < 1800, "unexpected rim differences: {rim_diffs}");
 
         // Verify clipped tile render is bit-for-bit identical inside the clip rect.
@@ -1250,7 +1255,12 @@ mod tests {
             h: 100.0,
         };
         let mut clipped = Pixmap::new(200, 200).unwrap();
-        render_stroke(&mut clipped.as_mut(), &stroke, Transform::identity(), Some(clip));
+        render_stroke(
+            &mut clipped.as_mut(),
+            &stroke,
+            Transform::identity(),
+            Some(clip),
+        );
         for y in 40..140 {
             for x in 50..140 {
                 assert_eq!(

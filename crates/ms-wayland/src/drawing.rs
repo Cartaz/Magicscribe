@@ -43,6 +43,7 @@ impl WaylandApp {
         for overlay in &mut self.overlays {
             overlay.draw(&self.factory, &self.qh, ink);
         }
+        self.schedule_gpu_release();
     }
 
     // --- Toolbar, floating palette and tooltip ---

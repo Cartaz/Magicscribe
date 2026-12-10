@@ -7,7 +7,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use ms_core::{Point, Stroke, UNDO_MAX_DEPTH};
@@ -243,11 +243,7 @@ impl CanvasLayer {
         {
             let target = strokes.len() - self.undo_reach;
             self.advance_base_to(strokes, target);
-            let Some(mut layer) = self
-                .base
-                .clone()
-                .or_else(|| Pixmap::new(full.w, full.h))
-            else {
+            let Some(mut layer) = self.base.clone().or_else(|| Pixmap::new(full.w, full.h)) else {
                 return;
             };
             self.rasterize_range(&mut layer, full, strokes, target..strokes.len(), false);
@@ -347,11 +343,7 @@ impl CanvasLayer {
             self.base_len = target;
             return;
         }
-        let Some(mut base) = self
-            .base
-            .take()
-            .or_else(|| Pixmap::new(full.w, full.h))
-        else {
+        let Some(mut base) = self.base.take().or_else(|| Pixmap::new(full.w, full.h)) else {
             return;
         };
         self.rasterize_range(&mut base, full, strokes, self.base_len..target, false);
@@ -391,6 +383,8 @@ struct BandJob {
     row_bytes: usize,
     bands: usize,
     next_band: AtomicUsize,
+    /// Set when a worker panicked; `StripPool::run` re-raises it on the calling thread.
+    panicked: AtomicBool,
     origin: Point,
     scale: f64,
     jobs_ptr: *const (),
@@ -480,7 +474,9 @@ impl StripPool {
                 job
             };
             if let Some(job) = job {
-                let _ = catch_unwind(AssertUnwindSafe(|| Self::execute_bands(&job)));
+                if catch_unwind(AssertUnwindSafe(|| Self::execute_bands(&job))).is_err() {
+                    job.panicked.store(true, Ordering::Relaxed);
+                }
                 let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                 state.active -= 1;
                 if state.active == 0 {
@@ -541,6 +537,7 @@ impl StripPool {
             row_bytes,
             bands,
             next_band: AtomicUsize::new(0),
+            panicked: AtomicBool::new(false),
             origin,
             scale,
             jobs_ptr: jobs.as_ptr().cast::<()>(),
@@ -572,10 +569,16 @@ impl StripPool {
             state.epoch = state.epoch.wrapping_add(1);
             self.shared.1.notify_all();
         }
-        let _wait = WaitGuard {
+        let wait = WaitGuard {
             shared: &self.shared,
         };
         Self::execute_bands(&job);
+        drop(wait);
+        // A band a worker failed to draw would silently stay blank in the cached layer.
+        assert!(
+            !job.panicked.load(Ordering::Relaxed),
+            "a raster worker panicked"
+        );
     }
 }
 
