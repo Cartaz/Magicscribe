@@ -10,6 +10,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use ms_core::smooth::build_smooth_geometry;
@@ -203,6 +204,7 @@ pub struct GpuContext {
     pipe_clear_scissor: wgpu::RenderPipeline,
     pipe_blit_1x: wgpu::RenderPipeline,
     adapter_name: String,
+    lost: Arc<AtomicBool>,
 }
 
 impl GpuContext {
@@ -246,6 +248,14 @@ impl GpuContext {
         .ok()?;
         // wgpu panics on uncaptured errors by default, which would abort the whole app.
         device.on_uncaptured_error(Arc::new(|err| error!("Errore wgpu: {err}")));
+        let lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = Arc::clone(&lost);
+        device.set_device_lost_callback(move |reason, msg| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                error!("Device Vulkan perso ({reason:?}): {msg}");
+            }
+            lost_flag.store(true, Ordering::Relaxed);
+        });
 
         let stroke_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ms-stroke"),
@@ -471,6 +481,7 @@ impl GpuContext {
             pipe_clear_scissor,
             pipe_blit_1x,
             adapter_name,
+            lost,
         })
     }
 
@@ -488,6 +499,12 @@ impl GpuContext {
 
     pub fn format(&self) -> wgpu::TextureFormat {
         CANVAS_FORMAT
+    }
+
+    /// Whether the device is gone (GPU reset, driver crash). wgpu aborts on presenting or
+    /// discarding a frame of a lost device, so callers must stop using it.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     /// Whether a `width`×`height` canvas fits in this device's textures.

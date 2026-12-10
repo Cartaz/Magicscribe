@@ -309,7 +309,7 @@ impl CanvasLayer {
             && target_rect.h >= PARALLEL_MIN_HEIGHT
             && target.width() == target_rect.w
             && target.height() == target_rect.h
-            && std::thread::available_parallelism().map_or(1, usize::from) > 1;
+            && StripPool::global().workers > 0;
 
         if !use_parallel {
             let transform = self.transform(target_rect);
@@ -384,6 +384,7 @@ struct BandJob {
     bands: usize,
     next_band: AtomicUsize,
     /// Set when a worker panicked; `StripPool::run` re-raises it on the calling thread.
+    /// Release builds abort on panic, so this only matters in debug builds and tests.
     panicked: AtomicBool,
     origin: Point,
     scale: f64,

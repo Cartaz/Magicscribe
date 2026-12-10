@@ -22,7 +22,7 @@ use smithay_client_toolkit::{
     shm::Shm,
 };
 use tiny_skia::{Pixmap, PixmapMut};
-use tracing::warn;
+use tracing::{error, warn};
 use wayland_client::{
     Proxy, QueueHandle,
     globals::GlobalList,
@@ -90,6 +90,11 @@ impl SurfaceFactory {
     pub fn gpu_context(&self) -> Option<Rc<GpuContext>> {
         self.display_ptr?;
         let mut state = self.gpu.borrow_mut();
+        if let GpuState::Ready(ctx) = &*state
+            && ctx.is_lost()
+        {
+            *state = GpuState::Unavailable;
+        }
         if matches!(*state, GpuState::NotStarted) {
             *state = GpuContext::new()
                 .map_or(GpuState::Unavailable, |ctx| GpuState::Ready(Rc::new(ctx)));
@@ -249,14 +254,11 @@ pub struct Ink<'a> {
 struct GpuOverlay {
     ctx: Rc<GpuContext>,
     /// Vulkan swapchain on the overlay's `wl_surface`, held only while it shows ink.
-    swapchain: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
+    swapchain: Option<Swapchain>,
     canvas: GpuCanvas,
-    /// Frames in a row that could not be acquired in time.
-    timeouts: u32,
 }
 
-/// Frames in a row the swapchain may time out before the monitor switches to the CPU renderer.
-const MAX_FRAME_TIMEOUTS: u32 = 3;
+type Swapchain = (wgpu::Surface<'static>, wgpu::SurfaceConfiguration);
 
 /// Transparent drawing surface covering one monitor.
 pub struct OverlayView {
@@ -266,6 +268,9 @@ pub struct OverlayView {
     /// Declared BEFORE `shell` so `wgpu::Surface` is always destroyed before `WlSurface`.
     gpu: Option<GpuOverlay>,
     gpu_disabled: bool,
+    /// The `wl_surface` still carries a swapchain abandoned after a GPU loss: the overlay has
+    /// to be recreated.
+    broken: bool,
     pub shell: ShellSurface,
     /// CPU geometry & fallback raster cache (used when Vulkan/PreMultiplied is unavailable).
     pub canvas: CanvasLayer,
@@ -309,6 +314,7 @@ impl OverlayView {
             output_name,
             gpu: None,
             gpu_disabled: false,
+            broken: false,
             shell,
             canvas: CanvasLayer::new(
                 geometry.origin,
@@ -359,7 +365,7 @@ impl OverlayView {
 
     /// Draws the scheduled changes, unless the compositor is not ready yet.
     pub fn draw(&mut self, factory: &SurfaceFactory, qh: &QueueHandle<WaylandApp>, ink: Ink<'_>) {
-        if !self.needs_draw || !self.shell.can_draw() {
+        if self.broken || !self.needs_draw || !self.shell.can_draw() {
             return;
         }
         self.needs_draw = false;
@@ -436,7 +442,6 @@ impl OverlayView {
             self.gpu = Some(GpuOverlay {
                 ctx,
                 swapchain: None,
-                timeouts: 0,
                 canvas: GpuCanvas::new(self.canvas.origin(), lw, lh, self.canvas.scale()),
             });
             // From now on the CPU canvas only tracks the geometry.
@@ -444,6 +449,10 @@ impl OverlayView {
             self.ring = None;
         }
         let gpu = self.gpu.as_mut().expect("GPU overlay");
+        if gpu.ctx.is_lost() {
+            self.fall_back_to_cpu();
+            return false;
+        }
         if !gpu.ctx.fits(width, height) {
             warn!("Monitor da {width}x{height} oltre i limiti della GPU, uso il renderer CPU");
             self.fall_back_to_cpu();
@@ -461,6 +470,8 @@ impl OverlayView {
             } else {
                 gpu.canvas.release_layers();
             }
+            // Mesa ties explicit sync to the surface while the swapchain lives, and a shm
+            // buffer cannot carry it: the swapchain must go before the blank buffer comes.
             gpu.swapchain = None;
             // wgpu frees dropped resources only when it polls the device.
             let _ = ctx.device().poll(wgpu::PollType::Poll);
@@ -504,22 +515,13 @@ impl OverlayView {
         };
         let frame = match frame {
             Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Timeout) if gpu.timeouts < MAX_FRAME_TIMEOUTS => {
-                warn!("Frame Vulkan in ritardo, riprovo");
-                gpu.timeouts += 1;
-                // Keep the cache in step with the strokes, and retry on the next frame.
-                gpu.canvas.submit(&ctx, enc, false);
-                self.needs_draw = true;
-                self.shell.commit_frame(qh);
-                return true;
-            }
             Err(err) => {
+                // A timeout already blocked for a second: do not risk another one.
                 warn!("Swapchain Vulkan inutilizzabile ({err}), uso il renderer CPU");
                 self.fall_back_to_cpu();
                 return false;
             }
         };
-        gpu.timeouts = 0;
 
         let view = frame.texture.create_view(&Default::default());
         let dst_tex = config
@@ -535,6 +537,18 @@ impl OverlayView {
             &mut enc,
         );
         gpu.canvas.submit(&ctx, enc, false);
+        if ctx.is_lost() {
+            // wgpu aborts on presenting or discarding a frame of a lost device, and on
+            // destroying a swapchain whose frame is still out: leave both behind, together
+            // with this `wl_surface`, which keeps their explicit sync.
+            error!("Device Vulkan perso, ricreo l'overlay con il renderer CPU");
+            std::mem::forget(frame);
+            std::mem::forget(gpu.swapchain.take());
+            self.gpu = None;
+            self.gpu_disabled = true;
+            self.broken = true;
+            return true;
+        }
         self.showing_blank = false;
         self.pending = None;
 
@@ -546,6 +560,11 @@ impl OverlayView {
         self.shell.waiting_frame = true;
         frame.present();
         true
+    }
+
+    /// Whether the overlay must be replaced by a new one (see `broken`).
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 
     /// Whether this monitor needs the Vulkan device: it shows ink, or keeps hidden ink.
