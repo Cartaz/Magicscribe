@@ -11,7 +11,7 @@ members = [
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-version = "2.0.0"
+version = "1.0.0"
 
 [workspace.dependencies]
 ms-core = { path = "crates/ms-core" }

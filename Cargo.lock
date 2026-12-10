@@ -1059,14 +1059,14 @@ dependencies = [
 
 [[package]]
 name = "ms-core"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "ms-infra"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "jiff",
  "ms-core",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "ms-render"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -1096,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "ms-wayland"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "calloop",
  "ms-core",
