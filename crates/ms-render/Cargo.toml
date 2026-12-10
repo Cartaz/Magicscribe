@@ -7,10 +7,14 @@ license.workspace = true
 
 [dependencies]
 ab_glyph.workspace = true
+bytemuck.workspace = true
 ms-core.workspace = true
+pollster.workspace = true
+raw-window-handle.workspace = true
 resvg.workspace = true
 tiny-skia.workspace = true
 tracing.workspace = true
+wgpu.workspace = true
 
 [[bin]]
 name = "bench_renderer"

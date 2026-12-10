@@ -43,6 +43,21 @@ impl WaylandApp {
         for overlay in &mut self.overlays {
             overlay.draw(&self.factory, &self.qh, ink);
         }
+        let broken: Vec<u32> = self
+            .overlays
+            .iter()
+            .filter(|overlay| overlay.is_broken())
+            .map(|overlay| overlay.output_id)
+            .collect();
+        if !broken.is_empty() {
+            // Out of the list first: closing one ends the stroke, which draws the overlays again.
+            self.overlays.retain(|overlay| !overlay.is_broken());
+            for output_id in broken {
+                self.overlay_closed(output_id);
+            }
+        }
+        self.schedule_acquire_retry();
+        self.schedule_gpu_release();
     }
 
     // --- Toolbar, floating palette and tooltip ---

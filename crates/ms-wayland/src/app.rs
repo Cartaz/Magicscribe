@@ -37,6 +37,11 @@ const PULSE_FRAME: Duration = Duration::from_millis(66);
 const TOOLTIP_DELAY: Duration = Duration::from_millis(350);
 /// How long a closed toolbar waits to find out whether its monitor is going away.
 const CLOSE_GRACE: Duration = Duration::from_millis(250);
+/// How long the Vulkan device stays alive without ink. Starting it again costs ~15 ms on the
+/// next first stroke, so it is kept while the user is likely to draw again.
+const GPU_IDLE_RELEASE: Duration = Duration::from_secs(10);
+/// Wait before asking again for a swapchain image after a timeout.
+const ACQUIRE_RETRY: Duration = Duration::from_millis(16);
 
 /// External events delivered into the main loop from D-Bus workers and signals.
 #[derive(Debug, Clone)]
@@ -99,6 +104,9 @@ pub struct WaylandApp {
     pub(crate) drag: Option<ShellDrag>,
     /// Bumped whenever the hovered control changes, to cancel scheduled tooltips.
     hover_generation: u64,
+    /// Last time an overlay used the Vulkan device, while a release is scheduled.
+    gpu_last_used: Option<Instant>,
+    acquire_retry_armed: bool,
 
     pulse_origin: Instant,
     pulse_timer_armed: bool,
@@ -110,8 +118,9 @@ impl WaylandApp {
         qh: QueueHandle<Self>,
         loop_handle: LoopHandle<'static, Self>,
         settings_store: SettingsStore,
+        display_ptr: *mut std::ffi::c_void,
     ) -> Result<Self, String> {
-        let factory = SurfaceFactory::bind(globals, &qh)?;
+        let factory = SurfaceFactory::bind(globals, &qh, display_ptr)?;
         let output_order_object = globals.bind(&qh, 1..=1, ()).ok();
         Ok(Self {
             exit: false,
@@ -150,6 +159,8 @@ impl WaylandApp {
             slider_preview: None,
             drag: None,
             hover_generation: 0,
+            gpu_last_used: None,
+            acquire_retry_armed: false,
             pulse_origin: Instant::now(),
             pulse_timer_armed: false,
         })
@@ -367,6 +378,7 @@ impl WaylandApp {
         self.interrupt_stroke();
         self.overlays
             .retain(|overlay| overlay.output_id != output_id);
+        self.schedule_gpu_release();
         let timer = Timer::from_duration(CLOSE_GRACE);
         let _ = self
             .loop_handle
@@ -385,6 +397,7 @@ impl WaylandApp {
     pub(crate) fn remove_output(&mut self, output: &wl_output::WlOutput) {
         self.interrupt_stroke();
         self.overlays.retain(|overlay| &overlay.output != output);
+        self.schedule_gpu_release();
         if self.home_output.as_ref() == Some(output) {
             self.home_output = None;
             self.drop_chrome();
@@ -557,6 +570,67 @@ impl WaylandApp {
                 TimeoutAction::Drop
             },
         );
+    }
+
+    /// Releases the Vulkan device once no overlay has used it for [`GPU_IDLE_RELEASE`].
+    /// Draws again soon when an overlay skipped its frame after a swapchain timeout, so the
+    /// ink shows up even if no input follows.
+    pub(crate) fn schedule_acquire_retry(&mut self) {
+        if self.acquire_retry_armed || !self.overlays.iter().any(OverlayView::wants_retry) {
+            return;
+        }
+        self.acquire_retry_armed = self
+            .loop_handle
+            .insert_source(
+                Timer::from_duration(ACQUIRE_RETRY),
+                |_, _, app: &mut Self| {
+                    app.acquire_retry_armed = false;
+                    app.draw_overlays();
+                    TimeoutAction::Drop
+                },
+            )
+            .is_ok();
+    }
+
+    pub(crate) fn schedule_gpu_release(&mut self) {
+        if !self.factory.holds_gpu() {
+            return;
+        }
+        if self.overlays.iter().any(OverlayView::uses_gpu) {
+            if let Some(last_used) = &mut self.gpu_last_used {
+                *last_used = Instant::now();
+            }
+            return;
+        }
+        if self.gpu_last_used.is_some() {
+            return;
+        }
+        let armed = self.loop_handle.insert_source(
+            Timer::from_duration(GPU_IDLE_RELEASE),
+            |_, _, app: &mut Self| {
+                let Some(last_used) = app.gpu_last_used else {
+                    return TimeoutAction::Drop;
+                };
+                if app.overlays.iter().any(OverlayView::uses_gpu) {
+                    // In use again: the next time ink goes away schedules a new release.
+                    app.gpu_last_used = None;
+                    return TimeoutAction::Drop;
+                }
+                let idle = last_used.elapsed();
+                if idle < GPU_IDLE_RELEASE {
+                    return TimeoutAction::ToDuration(GPU_IDLE_RELEASE - idle);
+                }
+                app.gpu_last_used = None;
+                for overlay in &mut app.overlays {
+                    overlay.release_gpu();
+                }
+                app.factory.release_gpu();
+                TimeoutAction::Drop
+            },
+        );
+        if armed.is_ok() {
+            self.gpu_last_used = Some(Instant::now());
+        }
     }
 
     /// Hides the tooltip until another control is hovered.

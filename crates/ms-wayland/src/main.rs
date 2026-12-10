@@ -121,7 +121,14 @@ fn main() -> ExitCode {
 
     let settings_store = SettingsStore::load(paths.settings_file.clone());
 
-    let mut app = match WaylandApp::new(&globals, qh, event_loop.handle(), settings_store) {
+    let display_ptr = conn.backend().display_ptr().cast::<std::ffi::c_void>();
+    let mut app = match WaylandApp::new(
+        &globals,
+        qh,
+        event_loop.handle(),
+        settings_store,
+        display_ptr,
+    ) {
         Ok(a) => a,
         Err(err) => {
             error!("Wayland layer-shell non disponibile: {err}");
