@@ -4,7 +4,7 @@ MagicScribe is a lightweight, native Rust screen annotation tool for **KDE Plasm
 
 ## Supported platform
 
-MagicScribe 2.x has one production platform contract: **KDE Plasma on native Wayland**. It talks directly to the compositor via `smithay-client-toolkit` (`zwlr_layer_shell_v1`, `zxdg_output_manager_v1`, `wp_fractional_scale_manager_v1`, `wp_viewporter`, `wp_cursor_shape_manager_v1`) and renders via CPU SIMD (`tiny-skia`). X11/XWayland is not supported and exits explicitly with code `2`.
+MagicScribe 1.x has one production platform contract: **KDE Plasma on native Wayland**. It talks directly to the compositor via `smithay-client-toolkit` (`zwlr_layer_shell_v1`, `zxdg_output_manager_v1`, `wp_fractional_scale_manager_v1`, `wp_viewporter`, `wp_cursor_shape_manager_v1`) and draws strokes with Vulkan (`wgpu`), falling back to the CPU (`tiny-skia`) on any monitor where Vulkan is unavailable or fails. X11/XWayland is not supported and exits explicitly with code `2`.
 
 ## Usage
 
@@ -37,8 +37,8 @@ crates/
 ├── ms-core/     # Pure domain: tools, strokes, undo history, settings schema, toolbar layout,
 │                # tooltip texts, point simplification and smoothing
 ├── ms-infra/    # XDG paths, settings file, single instance, logging, global shortcuts, tray
-├── ms-render/   # tiny-skia stroke engine, per-monitor canvas cache with partial repaints,
-│                # eraser cursor, toolbar/palette/tooltip renderer
+├── ms-render/   # Vulkan (wgpu) and tiny-skia stroke engines, per-monitor canvas caches with
+│                # partial repaints, eraser cursor, toolbar/palette/tooltip renderer
 └── ms-wayland/  # `magicscribe` binary: layer-shell surfaces, frame pacing, input handling
 ```
 
