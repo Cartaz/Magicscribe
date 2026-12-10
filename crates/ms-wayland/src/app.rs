@@ -374,6 +374,7 @@ impl WaylandApp {
         self.interrupt_stroke();
         self.overlays
             .retain(|overlay| overlay.output_id != output_id);
+        self.schedule_gpu_release();
         let timer = Timer::from_duration(CLOSE_GRACE);
         let _ = self
             .loop_handle
@@ -392,6 +393,7 @@ impl WaylandApp {
     pub(crate) fn remove_output(&mut self, output: &wl_output::WlOutput) {
         self.interrupt_stroke();
         self.overlays.retain(|overlay| &overlay.output != output);
+        self.schedule_gpu_release();
         if self.home_output.as_ref() == Some(output) {
             self.home_output = None;
             self.drop_chrome();

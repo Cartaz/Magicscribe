@@ -251,7 +251,12 @@ struct GpuOverlay {
     /// Vulkan swapchain on the overlay's `wl_surface`, held only while it shows ink.
     swapchain: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
     canvas: GpuCanvas,
+    /// Frames in a row that could not be acquired in time.
+    timeouts: u32,
 }
+
+/// Frames in a row the swapchain may time out before the monitor switches to the CPU renderer.
+const MAX_FRAME_TIMEOUTS: u32 = 3;
 
 /// Transparent drawing surface covering one monitor.
 pub struct OverlayView {
@@ -431,6 +436,7 @@ impl OverlayView {
             self.gpu = Some(GpuOverlay {
                 ctx,
                 swapchain: None,
+                timeouts: 0,
                 canvas: GpuCanvas::new(self.canvas.origin(), lw, lh, self.canvas.scale()),
             });
             // From now on the CPU canvas only tracks the geometry.
@@ -498,15 +504,22 @@ impl OverlayView {
         };
         let frame = match frame {
             Ok(frame) => frame,
-            Err(err) => {
-                warn!("Frame Vulkan non disponibile: {err}");
+            Err(wgpu::SurfaceError::Timeout) if gpu.timeouts < MAX_FRAME_TIMEOUTS => {
+                warn!("Frame Vulkan in ritardo, riprovo");
+                gpu.timeouts += 1;
                 // Keep the cache in step with the strokes, and retry on the next frame.
                 gpu.canvas.submit(&ctx, enc, false);
                 self.needs_draw = true;
                 self.shell.commit_frame(qh);
                 return true;
             }
+            Err(err) => {
+                warn!("Swapchain Vulkan inutilizzabile ({err}), uso il renderer CPU");
+                self.fall_back_to_cpu();
+                return false;
+            }
         };
+        gpu.timeouts = 0;
 
         let view = frame.texture.create_view(&Default::default());
         let dst_tex = config

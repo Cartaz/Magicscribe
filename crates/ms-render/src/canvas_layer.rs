@@ -280,9 +280,9 @@ impl CanvasLayer {
     }
 
     /// Rasterizes every stroke in `range` whose bounds intersect `target_rect` into `target`.
-    /// Splits large multi-stroke repaints into 64-row horizontal bands across a lazy bounded
-    /// worker pool (zero threads at idle, dynamic band work-stealing, zero per-repaint thread
-    /// spawn jitter).
+    /// Splits large multi-stroke repaints into 64-row horizontal bands across a bounded worker
+    /// pool (spawned on the first large repaint and kept for the life of the process, dynamic
+    /// band work-stealing, zero per-repaint thread spawn jitter).
     fn rasterize_range(
         &mut self,
         target: &mut Pixmap,
